@@ -1,0 +1,45 @@
+name: Attach tested release artifacts
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  attach:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Check the published tag and version
+        run: |
+          test "$RELEASE_TAG" = "v$(cat VERSION)"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: X-Gen-Lab/universal-boot-tools
+          ref: 7ba214cfd89ef5e867381e737cdb1c948faf4b9e
+          path: dependencies/image
+          persist-credentials: false
+      - run: python -m pip install './dependencies/image[crypto]' '.[ble]'
+      - run: python -m unittest discover -s tests -v
+      - name: Build the wheel and attach it to the existing release
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          python -m pip wheel --no-deps . -w dist
+          cd dist
+          sha256sum *.whl > SHA256SUMS
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" *.whl SHA256SUMS
