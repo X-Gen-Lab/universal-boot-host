@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: X-Gen-Lab/universal-boot-tools
-          ref: 7ba214cfd89ef5e867381e737cdb1c948faf4b9e
+          ref: 725b8b160444912ac27a2ff9d6c75f51fb8444c9
           path: dependencies/image
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
@@ -37,7 +37,7 @@ jobs:
       - name: Exercise installed wheels outside the source tree
         run: |
           python -m venv "$RUNNER_TEMP/uff-host-venv"
-          "$RUNNER_TEMP/uff-host-venv/bin/python" -m pip install --no-index dist/*.whl
+          "$RUNNER_TEMP/uff-host-venv/bin/python" -m pip install dist/*.whl
           version=$(cat VERSION)
           cd "$RUNNER_TEMP"
           test "$("$RUNNER_TEMP/uff-host-venv/bin/uff-update" --version)" = "$version"

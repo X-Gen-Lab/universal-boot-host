@@ -50,3 +50,9 @@ uff-fleet release.ufr --deployment deployment.json --state fleet-state.json
 ## 开发
 
 从两个项目已安装的虚拟环境中执行 `python -m unittest discover -s tests -v`。设置 `UFF_NATIVE_TEST_BINARY` 为 `uff_native` 的绝对路径时，套件还会在真实主机子进程、TCP 回环和文件型设备之间重放断线与丢包。CI 从固定摘要的设备 RC1 源码制品构建该程序。版本源为 `VERSION`，采用 SemVer 2.0.0，许可证为 MIT。
+
+## Studio SDK
+
+公共接口位于 `uff_host.api`、`uff_host.jobs` 和 `uff_host.runtime`。命令 `uff-job` 和 Studio 复用事务意图、恢复和结果核对。Host RC4 依赖 Tools RC3，安装时应同时提供两份对应的 wheel。
+
+GitHub Releases 随版本提供 wheel、SHA256SUMS 和 provenance.json。构建使用标签对应提交的 SOURCE_DATE_EPOCH 和 pyproject.toml 锁定的构建后端，流水线比较两次独立源码导出的 wheel。
