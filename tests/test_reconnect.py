@@ -61,6 +61,13 @@ class NativeReconnectTests(unittest.TestCase):
                                         "--public-key", str(self.public), "--maintenance",
                                         "--strategy", "copy", "--self-test", app])
 
+    def assert_pending_first_boot(self, state, transaction):
+        # Native copies sectors while serving requests. An outstanding first boot
+        # can be observed on either side of the INSTALLING -> TRIAL transition.
+        self.assertIn(state["phase"], ("INSTALLING", "TRIAL"))
+        self.assertEqual((state["attempts"], state["transaction"], state["manifest_digest"]),
+                         (0, transaction, uff_image.inspect_image(self.raw)["manifest_digest"]))
+
     def test_replays_partial_live_sector_before_appending(self):
         with self.device() as client:
             client.begin(17, self.raw[:512])
@@ -201,7 +208,7 @@ class NativeReconnectTests(unittest.TestCase):
             with uff.open_client(ble={"address": "permission-denied", "factory": Bridge}, timeout=3) as host:
                 with self.assertRaisesRegex(PermissionError, "characteristic access denied"):
                     host.upgrade(self.image, 19)
-            self.assertEqual(device.status()["phase"], "INSTALLING")
+            self.assert_pending_first_boot(device.status(), 19)
 
             peer = {"address": "native-bridge", "factory": Bridge}
             with uff.open_client(ble=peer, timeout=3) as host:
@@ -261,14 +268,14 @@ class NativeReconnectTests(unittest.TestCase):
 
             def switched_candidate():
                 state = actual_status()
-                if state["phase"] == "INSTALLING":
+                if state["phase"] in ("INSTALLING", "TRIAL") and state["attempts"] == 0:
                     state["transaction"] += 1
                 return state
 
             with patch.object(device, "status", side_effect=switched_candidate):
                 with self.assertRaises(uff.ProtocolError):
                     device.upgrade(self.image, 13)
-            self.assertEqual(device.status()["phase"], "INSTALLING")
+            self.assert_pending_first_boot(device.status(), 13)
             with patch.object(device, "query_image", return_value={"manifest_digest": "f" * 64}):
                 with self.assertRaises(uff.ProtocolError):
                     device.upgrade(self.image, 13)
