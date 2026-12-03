@@ -1,5 +1,7 @@
 """Host-only protocol tests. No device or UFF source checkout is required."""
 import binascii
+from contextlib import nullcontext
+import os
 from pathlib import Path
 import socket
 import struct
@@ -70,6 +72,18 @@ class WireTest(unittest.TestCase):
             right.sendall(b"UFFU\xff" + wrong + valid + valid)
             self.assertEqual(rd.receive(time.monotonic() + 1), valid)
             self.assertEqual(rd.receive(time.monotonic() + 1), valid)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX tty")
+    def test_unplugged_tty_preserves_pending_result_and_transfer_failure(self):
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                master, slave = os.openpty()
+                self.addCleanup(os.close, slave)
+                expected = self.assertRaisesRegex(EOFError, "lost response") if interrupted else nullcontext()
+                with expected, uff.open_client(tty=os.ttyname(slave)):
+                    os.close(master)
+                    if interrupted:
+                        raise EOFError("lost response")
 
     def test_socketcan_structs_traverse_real_datagram_sockets(self):
         for mtu in (8, 64):

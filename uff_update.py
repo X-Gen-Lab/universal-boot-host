@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import binascii
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -286,7 +287,14 @@ def open_client(*, command=None, tty=None, can=None, tcp=None, ble=None, timeout
                 termios.tcsetattr(fd, termios.TCSANOW, state)
                 yield Client(StreamTransport(fd, fd), timeout)
             finally:
-                termios.tcsetattr(fd, termios.TCSANOW, original)
+                try:
+                    termios.tcsetattr(fd, termios.TCSANOW, original)
+                except termios.error as exc:
+                    # A USB CDC port can disappear when the application takes over.
+                    if exc.args[0] not in (errno.EIO, errno.ENODEV, errno.ENXIO):
+                        raise
+        except termios.error as exc:
+            raise OSError(*exc.args) from exc
         finally:
             os.close(fd)
         return
@@ -419,8 +427,39 @@ class Client:
     def reboot(self, transaction=None):
         self.request(REBOOT, self._tid(transaction))
 
+    def _download(self, payload, length, maximum, state):
+        transaction = state["transaction"]
+        committed, received = state["committed"], state["received"]
+        if state["total"] != length or not 0 <= committed <= received <= length:
+            raise ProtocolError("inconsistent device download bounds")
+        # The prefix between the checkpoint and 'received' can still be volatile.
+        # RC1 devices compare complete duplicate writes and report the global offsets.
+        offset = committed
+        payload.seek(offset)
+        while offset < length:
+            boundary = received if offset < received else length
+            data = payload.read(min(maximum, boundary - offset))
+            if not data:
+                raise ProtocolError("image changed during transfer")
+            ack = self.write(transaction, offset, data)
+            offset += len(data)
+            received = max(offset, received)
+            if ack["received"] != received or not committed <= ack["committed"] <= received:
+                raise ProtocolError("inconsistent RECEIVED / COMMITTED acknowledgement")
+            committed = ack["committed"]
+        if committed != length:
+            raise ProtocolError("device has not committed the complete image")
+
+    def _check_confirmed(self, state, identity):
+        if (state["manifest_digest"] != identity or state["confirmed_manifest_digest"] != identity
+                or self.query_image()["manifest_digest"] != identity):
+            raise ProtocolError("confirmed image disagrees with the requested manifest")
+
     def prepare(self, path, transaction=None):
-        """Preflight a bounded manifest and resume only its matching transaction."""
+        """Return READY or an already confirmed state for the requested image."""
+        return self._prepare(path, transaction, resume_activation=False)
+
+    def _prepare(self, path, transaction, *, resume_activation):
         caps = self.capabilities()
         with Path(path).open("rb") as payload:
             length = os.fstat(payload.fileno()).st_size
@@ -436,42 +475,74 @@ class Client:
                 raise ProtocolError("truncated signed envelope")
             identity = hashlib.sha256(envelope[:-64]).hexdigest()
             state = self.status()
-            if (state["phase"] == "IDLE" and state["last_result"] == "CONFIRMED"
-                    and state["confirmed_manifest_digest"] == identity
-                    and transaction in (None, state["transaction"])
-                    and self.query_image()["manifest_digest"] == identity):
+            same_transaction = transaction in (None, state["transaction"])
+            if (same_transaction and state["phase"] == "IDLE" and state["last_result"] == "CONFIRMED"
+                    and state["confirmed_manifest_digest"] == identity):
+                self._check_confirmed(state, identity)
                 return state
-            if state["phase"] in ("DOWNLOADING", "READY"):
-                if (identity != state["manifest_digest"] or
-                        transaction is not None and transaction != state["transaction"]):
+            if state["phase"] in ("IDLE", "RECOVERY"):
+                if (resume_activation and same_transaction and state["manifest_digest"] == identity
+                        and state["last_result"] in ("ABORTED", "ROLLED_BACK", "FAILED")):
+                    return state
+                if transaction is None:
+                    transaction = state["transaction"] + 1
+            else:
+                if not same_transaction or state["manifest_digest"] != identity:
                     raise DeviceError(-15, BEGIN)
                 transaction = state["transaction"]
                 if state["phase"] == "READY":
+                    if (state["total"], state["received"], state["committed"]) != (length, length, length):
+                        raise ProtocolError("READY image has an inconsistent size or checkpoint")
                     return state
-            elif state["phase"] not in ("IDLE", "RECOVERY"):
-                raise DeviceError(-13, BEGIN)
-            elif transaction is None:
-                transaction = state["transaction"] + 1
+                if state["phase"] != "DOWNLOADING":
+                    if resume_activation:
+                        return state
+                    raise DeviceError(-13, BEGIN)
             self.begin(transaction, envelope)
             state = self.status()
-            offset = state["received"]
-            if (state["transaction"] != transaction or state["phase"] != "DOWNLOADING"
-                    or state["manifest_digest"] != identity or not state["committed"] <= offset <= length):
-                raise ProtocolError("inconsistent resume identity or offset")
-            payload.seek(offset)
-            while offset < length:
-                data = payload.read(min(caps["max_chunk"], length - offset))
-                if not data:
-                    raise ProtocolError("image changed during transfer")
-                ack = self.write(transaction, offset, data)
-                offset += len(data)
-                if ack["received"] != offset or not 0 <= ack["committed"] <= offset:
-                    raise ProtocolError("inconsistent RECEIVED / COMMITTED acknowledgement")
+            if (state["phase"] != "DOWNLOADING" or state["transaction"] != transaction
+                    or state["manifest_digest"] != identity):
+                raise ProtocolError("device did not admit the requested transaction")
+            self._download(payload, length, caps["max_chunk"], state)
             self.end(transaction)
             state = self.status()
-            if state["phase"] != "READY" or state["transaction"] != transaction:
-                raise ProtocolError("device did not commit the image to READY")
+            if (state["phase"] != "READY" or state["transaction"] != transaction
+                    or state["manifest_digest"] != identity
+                    or (state["total"], state["received"], state["committed"]) != (length, length, length)):
+                raise ProtocolError("device did not commit the requested image to READY")
             return state
+
+    def upgrade(self, path, transaction=None):
+        """Resume one signed candidate through activation and observe its local confirmation."""
+        state = self._prepare(path, transaction, resume_activation=True)
+        tid, identity = state["transaction"], state["manifest_digest"]
+        if state["phase"] in ("IDLE", "RECOVERY"):
+            return dict(state, confirmed=state["last_result"] == "CONFIRMED", reset_acknowledged=False)
+
+        def observe():
+            live = self.status()
+            if live["transaction"] != tid or live["manifest_digest"] != identity:
+                raise ProtocolError("device transaction changed during activation")
+            return live
+
+        reset_acknowledged = False
+        try:
+            if state["phase"] == "READY":
+                self.activate(tid)
+                state = observe()
+            if state["phase"] == "INSTALLING" or (state["phase"] == "TRIAL" and state["attempts"] == 0):
+                self.reboot(tid)
+                reset_acknowledged = True
+                state = observe()
+            confirmed = state["phase"] == "IDLE" and state["last_result"] == "CONFIRMED"
+            if confirmed:
+                self._check_confirmed(state, identity)
+        except (EOFError, OSError):
+            # A physical device can change endpoints after either request. A later
+            # invocation re-observes this transaction before deciding to act again.
+            return dict(transaction=tid, manifest_digest=identity, phase=None, last_result=None,
+                        confirmed=False, reset_acknowledged=reset_acknowledged)
+        return dict(state, confirmed=confirmed, reset_acknowledged=reset_acknowledged)
 
 
 def host_version():
@@ -543,14 +614,7 @@ def main(argv=None):
             if op == "slot":
                 result = client.slot_info(args.role)
             elif op in ("prepare", "upgrade"):
-                result = client.prepare(args.image_file, args.transaction)
-                if op == "upgrade" and result["phase"] == "READY":
-                    tid = result["transaction"]
-                    client.activate(tid)
-                    client.reboot(tid)
-                    # A physical port can disappear as its app takes over. Here
-                    # acceptance means only that activation/reset were accepted.
-                    result = {"transaction": tid, "reset_acknowledged": True}
+                result = getattr(client, op)(args.image_file, args.transaction)
             elif op in ("activate", "abort", "reboot"):
                 getattr(client, op)(args.transaction)
                 result = {"accepted": op}
@@ -560,6 +624,8 @@ def main(argv=None):
                         "image": client.query_image}
                 result = read[op]()
         print(json.dumps(result, sort_keys=True))
+        if op == "upgrade" and not result["confirmed"]:
+            return 1 if result["last_result"] in ("ABORTED", "ROLLED_BACK", "FAILED") else 3
         return 0
     except (OSError, EOFError, ValueError, RuntimeError, struct.error) as exc:
         print(f"uff-update: {exc}", file=sys.stderr)
