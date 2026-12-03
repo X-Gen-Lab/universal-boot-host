@@ -537,7 +537,11 @@ class Client:
             confirmed = state["phase"] == "IDLE" and state["last_result"] == "CONFIRMED"
             if confirmed:
                 self._check_confirmed(state, identity)
-        except (EOFError, OSError):
+        except (EOFError, OSError) as exc:
+            if (isinstance(exc, OSError) and not isinstance(exc, (ConnectionError, TimeoutError))
+                    and exc.errno not in (errno.EIO, errno.ENXIO, errno.ENODEV, errno.ENETDOWN,
+                                          errno.ENETRESET, errno.ENETUNREACH, errno.EHOSTUNREACH)):
+                raise
             # A physical device can change endpoints after either request. A later
             # invocation re-observes this transaction before deciding to act again.
             return dict(transaction=tid, manifest_digest=identity, phase=None, last_result=None,

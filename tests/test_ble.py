@@ -15,6 +15,7 @@ class Peripheral:
     mtu_size = 23
 
     def __init__(self, address, disconnected_callback, timeout):
+        self.address = address
         self.events = []
         self.lost = disconnected_callback
         self.is_connected = False
@@ -76,6 +77,49 @@ class GattTests(unittest.TestCase):
                 link.receive(time.monotonic() + 1)
         with uff_update.open_client(ble={"address": "peer", "factory": Peripheral}, timeout=1) as client:
             self.assertEqual(client.request(12, b"fresh"), b"fresh")
+
+    def test_backend_write_failure_uses_observed_link_state(self):
+        class BackendError(Exception):
+            pass
+
+        class BrokenWrite(Peripheral):
+            async def write_gatt_char(self, char, data, response):
+                if self.address == "callback":
+                    self.lost(self)
+                if self.address == "offline":
+                    self.is_connected = False
+                raise BackendError("write not permitted by peer")
+
+        for peer, expected in (("callback", ConnectionError), ("offline", ConnectionError),
+                               ("online", BackendError)):
+            with self.subTest(peer=peer), uff_ble.open_ble_transport(peer, factory=BrokenWrite) as link:
+                with self.assertRaises(expected) as failure:
+                    link.send(b"request", time.monotonic() + 1)
+                if peer == "online":
+                    self.assertEqual(str(failure.exception), "write not permitted by peer")
+                    self.assertFalse(link.closed.is_set())
+                else:
+                    self.assertIsInstance(failure.exception.__cause__, BackendError)
+                    self.assertTrue(link.closed.is_set())
+
+    def test_close_tolerates_disconnection_during_cleanup_and_releases_loop(self):
+        class BackendError(Exception):
+            pass
+
+        class RaceOnClose(Peripheral):
+            async def disconnect(self):
+                if self.address == "already-gone":
+                    self.is_connected = False
+                    self.lost(self)
+                raise BackendError("backend cleanup failed")
+
+        with uff_ble.open_ble_transport("already-gone", factory=RaceOnClose) as link:
+            self.assertFalse(link.closed.is_set())
+        self.assertFalse(link.thread.is_alive())
+        with self.assertRaisesRegex(BackendError, "cleanup failed"):
+            with uff_ble.open_ble_transport("online", factory=RaceOnClose) as link:
+                self.assertFalse(link.closed.is_set())
+        self.assertFalse(link.thread.is_alive())
 
     def test_timeout_and_missing_characteristic_are_explicit(self):
         with uff_ble.open_ble_transport("peer", factory=Peripheral, timeout=1) as link:

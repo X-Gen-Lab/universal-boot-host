@@ -168,6 +168,51 @@ class NativeReconnectTests(unittest.TestCase):
                              ("IDLE", "CONFIRMED", 7))
             self.assertIn((uff.IMAGE, None), sent)
 
+    def test_gatt_reset_write_consumed_before_backend_reports_disconnect(self):
+        from test_ble import Peripheral
+
+        with self.device() as device:
+            class Bridge(Peripheral):
+                async def write_gatt_char(self, char, data, response):
+                    self.input.extend(data)
+                    packet = uff.take_frame(self.input)
+                    if packet is None:
+                        return
+                    command, _, _ = uff.decode(packet)
+                    if command == uff.REBOOT and self.address == "permission-denied":
+                        raise PermissionError("GATT characteristic access denied")
+                    deadline = time.monotonic() + 3
+                    device.transport.send(packet, deadline)
+                    reply = device.transport.receive(deadline)
+                    if command == uff.REBOOT:
+                        self.events.append("remote-reset")
+                        self.lost(self)  # The backend's is_connected property is still stale.
+                        raise RuntimeError("characteristic vanished during reset")
+                    for start in range(0, len(reply), self.mtu_size - 3):
+                        self.notify_cb(self.notify, reply[start:start + self.mtu_size - 3])
+
+                async def disconnect(self):
+                    if not self.is_connected:
+                        return
+                    if "remote-reset" in self.events:
+                        raise RuntimeError("peer has already gone")
+                    await super().disconnect()
+
+            with uff.open_client(ble={"address": "permission-denied", "factory": Bridge}, timeout=3) as host:
+                with self.assertRaisesRegex(PermissionError, "characteristic access denied"):
+                    host.upgrade(self.image, 19)
+            self.assertEqual(device.status()["phase"], "INSTALLING")
+
+            peer = {"address": "native-bridge", "factory": Bridge}
+            with uff.open_client(ble=peer, timeout=3) as host:
+                outcome = host.upgrade(self.image, 19)
+                self.assertFalse(outcome["confirmed"])
+                self.assertFalse(outcome["reset_acknowledged"])
+            with uff.open_client(ble=peer, timeout=3) as host:
+                outcome = host.upgrade(self.image, 19)
+                self.assertEqual((outcome["phase"], outcome["attempts"]), ("TRIAL", 1))
+                self.assertFalse(outcome["confirmed"])
+
     def test_failed_attempt_requires_a_fresh_transaction_for_reinstallation(self):
         with self.device() as device:
             self.assertFalse(device.upgrade(self.image, 4)["confirmed"])

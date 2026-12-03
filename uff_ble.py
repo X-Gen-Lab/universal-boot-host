@@ -75,7 +75,15 @@ class GattTransport:
         for i in range(0, len(data), self.fragment):
             if self.closed.is_set():
                 raise ConnectionError("GATT disconnected")
-            await self.client.write_gatt_char(self.write_char, data[i:i + self.fragment], response=True)
+            try:
+                await self.client.write_gatt_char(self.write_char, data[i:i + self.fragment], response=True)
+            except Exception as exc:
+                # A radio backend can lose the link after delivering a complete
+                # request but before returning the final GATT write response.
+                if self.closed.is_set() or not self.client.is_connected:
+                    self.disconnected()
+                    raise ConnectionError("GATT disconnected during write; reconnect to resume") from exc
+                raise
 
     def send(self, data, deadline):
         if self.closed.is_set():
@@ -103,7 +111,11 @@ class GattTransport:
     async def disconnect(self):
         try:
             if self.client is not None and self.client.is_connected:
-                await self.client.disconnect()
+                try:
+                    await self.client.disconnect()
+                except Exception:
+                    if not self.closed.is_set() and self.client.is_connected:
+                        raise
         finally:
             self.disconnected()
 
