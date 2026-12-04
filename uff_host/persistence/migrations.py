@@ -1,6 +1,6 @@
 """Transactional Station Store schema migrations."""
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 MIGRATIONS = {
     1: (
@@ -61,6 +61,11 @@ MIGRATIONS = {
         """CREATE TABLE hazards (
             resource TEXT NOT NULL REFERENCES resources(id), owner TEXT NOT NULL,
             mode TEXT NOT NULL, PRIMARY KEY(resource, owner))""",
+    ),
+    3: (
+        """CREATE TABLE task_waits (
+            run TEXT NOT NULL, task TEXT NOT NULL, resume_at INTEGER NOT NULL,
+            PRIMARY KEY(run, task), FOREIGN KEY(run, task) REFERENCES tasks(run, id))""",
     ),
 }
 
