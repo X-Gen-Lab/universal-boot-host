@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from uff_host.deployment.models import Mode, Resource, ResourceClaim
-from uff_host.persistence.migrations import MIGRATIONS, StationStoreError
+from uff_host.persistence.migrations import MIGRATIONS, SCHEMA_VERSION, StationStoreError
 from uff_host.persistence.station import StationStore
 from uff_host.resources.arbiter import ResourceArbiter
 
@@ -158,4 +158,4 @@ with ResourceArbiter(store).coordinate() as owner:
             self.assertIsNotNone(coordinator.try_acquire("req", "owner", [x("old")]).lease)
         with sqlite3.connect(path) as db:
             self.assertEqual(db.execute("SELECT id FROM station").fetchone()[0], "legacy")
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)

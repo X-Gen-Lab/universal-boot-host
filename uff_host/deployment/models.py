@@ -66,6 +66,7 @@ class Evidence(StrEnum):
 class RunState(StrEnum):
     CREATED = "created"
     RUNNING = "running"
+    PAUSING = "pausing"
     PAUSED = "paused"
     BLOCKED = "blocked"
     COMPLETED = "completed"
