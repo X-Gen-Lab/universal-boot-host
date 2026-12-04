@@ -56,3 +56,9 @@ uff-fleet release.ufr --deployment deployment.json --state fleet-state.json
 公共接口位于 `uff_host.api`、`uff_host.jobs` 和 `uff_host.runtime`。命令 `uff-job` 和 Studio 复用事务意图、恢复和结果核对。Host RC4 依赖 Tools RC3，安装时应同时提供两份对应的 wheel。
 
 GitHub Releases 随版本提供 wheel、SHA256SUMS 和 provenance.json。构建使用标签对应提交的 SOURCE_DATE_EPOCH 和 pyproject.toml 锁定的构建后端，流水线比较两次独立源码导出的 wheel。
+
+## 多设备部署架构 / Multi-device deployment architecture
+
+[Phase 0 设计基线与 ADR](docs/deployment/README.md)记录领域模型、资源仲裁、持久化恢复、供电和安全互锁，以及各阶段的验收条件。
+
+The [Phase 0 design records](docs/deployment/README.md) define the planned Host deployment engine, recovery contracts and cross-repository qualification.
