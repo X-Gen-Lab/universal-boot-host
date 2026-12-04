@@ -9,6 +9,8 @@ import tempfile
 
 from uff_release import IDENTITY, ReleaseError, atomic_write, canonical, decode_json, limited_read, semver
 
+from .deployment.recovery import readback_matches, reset_eligible
+
 MAX_JOURNAL = 65536
 QUIESCENT = {"IDLE", "RECOVERY"}
 ACTIVE = {"INSTALLING", "TRIAL", "CONFIRMING", "REVERTING"}
@@ -66,10 +68,8 @@ def validate_state(state, bundle):
 def confirmed(client, live, fields):
     if live["phase"] != "IDLE" or live["confirmed_manifest_digest"] != fields["manifest_digest"]:
         return False
-    info = client.query_image()
-    for field in ("manifest_digest", "payload_digest", "version", "security_counter"):
-        if info[field] != fields[field]:
-            raise ReleaseError("device's confirmed image disagrees with the signed release")
+    if not readback_matches(client.query_image(), fields):
+        raise ReleaseError("device's confirmed image disagrees with the signed release")
     return True
 
 
@@ -227,9 +227,7 @@ def reconcile(bundle, path, open_device, interlock, *, replace_held=False, on_ch
                     stage(name, "WAITING")
                 # No trial has executed in these states. This also closes the
                 # intent/send crash window without resetting a running trial.
-                if report["phase"] == "INSTALLING" or (
-                    report["phase"] == "TRIAL" and report["attempts"] == 0
-                ):
+                if reset_eligible(report):
                     device.reboot(node["transaction"])
                 if not confirmed(device, device.status(), fields):
                     return False

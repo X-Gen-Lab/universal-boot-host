@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import struct
 
+from .deployment.recovery import require_transaction, reset_eligible
 from .protocol import BEGIN, DeviceError, ProtocolError
 from .session import DeviceSession
 
@@ -142,22 +143,16 @@ class Client(DeviceSession):
         if state["phase"] in ("IDLE", "RECOVERY"):
             return dict(state, confirmed=state["last_result"] == "CONFIRMED", reset_acknowledged=False)
 
-        def observe():
-            live = self.status()
-            if live["transaction"] != tid or live["manifest_digest"] != identity:
-                raise ProtocolError("device transaction changed during activation")
-            return live
-
         reset_acknowledged = False
         try:
             if state["phase"] == "READY":
                 self.activate(tid)
-                state = observe()
-            if state["phase"] == "INSTALLING" or (state["phase"] == "TRIAL" and state["attempts"] == 0):
+                state = require_transaction(self.status(), tid, identity)
+            if reset_eligible(state):
                 self.emit("reboot_intent", transaction=tid)
                 self.reboot(tid)
                 reset_acknowledged = True
-                state = observe()
+                state = require_transaction(self.status(), tid, identity)
             confirmed = state["phase"] == "IDLE" and state["last_result"] == "CONFIRMED"
             if confirmed:
                 self._check_confirmed(state, identity)
