@@ -247,26 +247,29 @@ class StationStore:
 
     def record_intent(self, attempt, transaction, before):
         """Bind a job once to the protocol's uint64 transaction and its original checkpoint."""
+        with self._connection(write=True) as db:
+            self._record_intent(db, attempt, transaction, before)
+
+    def _record_intent(self, db, attempt, transaction, before):
         number = integer(transaction, 0, (1 << 64) - 1)
         tid = number.to_bytes(8, "big")
         if not isinstance(before, dict):
             raise StationStoreError("transaction intent needs a checkpoint object")
         checkpoint = encode(before)
-        with self._connection(write=True) as db:
-            self._row(db, """SELECT id FROM attempts WHERE run=? AND task=? AND id=?
-                             AND generation=? AND outcome IS NULL""",
-                      (attempt.run_id, attempt.task_id, attempt.id, attempt.generation), "active attempt")
-            task = self._task(db, attempt.run_id, attempt.task_id)
-            job = self._row(db, "SELECT * FROM device_jobs WHERE run=? AND id=?",
-                            (attempt.run_id, task["job"]), "device job")
-            if job["transaction_id"] is not None:
-                if (job["transaction_id"], job["before"]) != (tid, checkpoint):
-                    raise StationStoreError("device job already owns a different transaction intent")
-                return
-            db.execute("UPDATE device_jobs SET transaction_id=?, before=? WHERE run=? AND id=?",
-                       (tid, checkpoint, attempt.run_id, task["job"]))
-            self._append(db, attempt.run_id, "transaction_intent", {"transaction": number},
-                         attempt.task_id, attempt.id, task["job"])
+        self._row(db, """SELECT id FROM attempts WHERE run=? AND task=? AND id=?
+                         AND generation=? AND outcome IS NULL""",
+                  (attempt.run_id, attempt.task_id, attempt.id, attempt.generation), "active attempt")
+        task = self._task(db, attempt.run_id, attempt.task_id)
+        job = self._row(db, "SELECT * FROM device_jobs WHERE run=? AND id=?",
+                        (attempt.run_id, task["job"]), "device job")
+        if job["transaction_id"] is not None:
+            if (job["transaction_id"], job["before"]) != (tid, checkpoint):
+                raise StationStoreError("device job already owns a different transaction intent")
+            return
+        db.execute("UPDATE device_jobs SET transaction_id=?, before=? WHERE run=? AND id=?",
+                   (tid, checkpoint, attempt.run_id, task["job"]))
+        self._append(db, attempt.run_id, "transaction_intent", {"transaction": number},
+                     attempt.task_id, attempt.id, task["job"])
 
     def device_job(self, run_id, job_id):
         with self._connection() as db:

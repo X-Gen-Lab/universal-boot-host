@@ -215,49 +215,61 @@ class ResourceArbiter:
         """Promote a leased device claim to ownership across attempts and process exits."""
         tid = None if transaction is None else integer(transaction, 0, (1 << 64) - 1).to_bytes(8, "big")
         with self._write() as db:
-            self._require_claim(db, lease, device, Mode.EXCLUSIVE)
-            prior = db.execute("SELECT owner, transaction_id FROM device_owners WHERE device=?", (device,)).fetchone()
-            if prior is None:
-                db.execute("INSERT INTO device_owners VALUES (?,?,?)", (device, lease.owner, tid))
-            elif (prior["owner"] != lease.owner or
-                  (prior["transaction_id"] is not None and prior["transaction_id"] != tid)):
-                raise StationStoreError("device already has a different transaction owner")
-            elif tid is not None:
-                db.execute("UPDATE device_owners SET transaction_id=? WHERE device=?", (tid, device))
+            self._hold_transaction(db, lease, device, tid)
+
+    def _hold_transaction(self, db, lease, device, tid):
+        self._require_claim(db, lease, device, Mode.EXCLUSIVE)
+        prior = db.execute("SELECT owner, transaction_id FROM device_owners WHERE device=?", (device,)).fetchone()
+        if prior is None:
+            db.execute("INSERT INTO device_owners VALUES (?,?,?)", (device, lease.owner, tid))
+        elif (prior["owner"] != lease.owner or
+              (prior["transaction_id"] is not None and prior["transaction_id"] != tid)):
+            raise StationStoreError("device already has a different transaction owner")
+        elif tid is not None:
+            db.execute("UPDATE device_owners SET transaction_id=? WHERE device=?", (tid, device))
 
     def clear_transaction(self, lease, device, transaction, *, evidence):
         """Called after reconciliation has established a releasable checkpoint."""
         identifier(evidence)
         tid = None if transaction is None else integer(transaction, 0, (1 << 64) - 1).to_bytes(8, "big")
         with self._write() as db:
-            self._require_claim(db, lease, device, Mode.EXCLUSIVE)
-            if not db.execute("""DELETE FROM device_owners
-                                 WHERE device=? AND owner=? AND transaction_id IS ?""",
-                              (device, lease.owner, tid)).rowcount:
-                raise StationStoreError("transaction ownership does not match")
-            self._record_evidence(db, "transaction_cleared", lease.owner, device, evidence)
+            self._clear_transaction(db, lease, device, tid, evidence)
+
+    def _clear_transaction(self, db, lease, device, tid, evidence):
+        self._require_claim(db, lease, device, Mode.EXCLUSIVE)
+        if not db.execute("""DELETE FROM device_owners
+                             WHERE device=? AND owner=? AND transaction_id IS ?""",
+                          (device, lease.owner, tid)).rowcount:
+            raise StationStoreError("transaction ownership does not match")
+        self._record_evidence(db, "transaction_cleared", lease.owner, device, evidence)
 
     def hold_hazard(self, lease, resource, mode):
         mode = Mode(mode)
         if mode == Mode.CAPACITY:
             raise StationStoreError("hazard reservations require shared or exclusive mode")
         with self._write() as db:
-            self._require_claim(db, lease, resource, mode)
-            prior = db.execute("SELECT mode FROM hazards WHERE resource=? AND owner=?",
-                               (resource, lease.owner)).fetchone()
-            if prior is None:
-                db.execute("INSERT INTO hazards VALUES (?,?,?)", (resource, lease.owner, mode))
-            elif prior["mode"] != mode:
-                raise StationStoreError("hazard mode cannot be replaced without reconciliation")
+            self._hold_hazard(db, lease, resource, mode)
+
+    def _hold_hazard(self, db, lease, resource, mode):
+        self._require_claim(db, lease, resource, mode)
+        prior = db.execute("SELECT mode FROM hazards WHERE resource=? AND owner=?",
+                           (resource, lease.owner)).fetchone()
+        if prior is None:
+            db.execute("INSERT INTO hazards VALUES (?,?,?)", (resource, lease.owner, mode))
+        elif prior["mode"] != mode:
+            raise StationStoreError("hazard mode cannot be replaced without reconciliation")
 
     def clear_hazard(self, lease, resource, *, evidence):
         identifier(evidence)
         with self._write() as db:
-            hold = self.store._row(db, "SELECT mode FROM hazards WHERE resource=? AND owner=?",
-                                   (resource, lease.owner), "hazard")
-            self._require_claim(db, lease, resource, Mode(hold["mode"]))
-            db.execute("DELETE FROM hazards WHERE resource=? AND owner=?", (resource, lease.owner))
-            self._record_evidence(db, "hazard_cleared", lease.owner, resource, evidence)
+            self._clear_hazard(db, lease, resource, evidence)
+
+    def _clear_hazard(self, db, lease, resource, evidence):
+        hold = self.store._row(db, "SELECT mode FROM hazards WHERE resource=? AND owner=?",
+                               (resource, lease.owner), "hazard")
+        self._require_claim(db, lease, resource, Mode(hold["mode"]))
+        db.execute("DELETE FROM hazards WHERE resource=? AND owner=?", (resource, lease.owner))
+        self._record_evidence(db, "hazard_cleared", lease.owner, resource, evidence)
 
     def _record_evidence(self, db, kind, owner, resource, evidence):
         db.execute("INSERT INTO resource_evidence(generation,kind,owner,resource,evidence) VALUES (?,?,?,?,?)",

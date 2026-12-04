@@ -114,15 +114,20 @@ class Station:
             self.endpoints[name] = Endpoint(kind, addr, opt)
 
     @contextmanager
-    def write_session(self, target):
+    def write_scope(self):
+        """Exclude legacy fleet or station writers for a device session or scheduler."""
         from .fleet import load_state
 
         with resource_lock("fleet/" + self.instance):
             journal = load_state(self.journal)
             if journal is not None and journal.get("phase") != "COMPLETE":
                 raise Rejected("FLEET_HELD")
-            with self.session(target) as client:
-                yield client
+            yield
+
+    @contextmanager
+    def write_session(self, target):
+        with self.write_scope(), self.session(target) as client:
+            yield client
 
     @contextmanager
     def session(self, target):
