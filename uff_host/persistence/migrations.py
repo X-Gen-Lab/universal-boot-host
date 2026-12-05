@@ -1,6 +1,6 @@
 """Transactional Station Store schema migrations."""
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 MIGRATIONS = {
     1: (
@@ -74,6 +74,11 @@ MIGRATIONS = {
             run TEXT PRIMARY KEY NOT NULL REFERENCES runs(id), sequence BLOB NOT NULL UNIQUE,
             manifest TEXT NOT NULL, artifact TEXT NOT NULL, fleet TEXT NOT NULL,
             phase TEXT NOT NULL, predecessor TEXT REFERENCES fleet_releases(run))""",
+    ),
+    5: (
+        "ALTER TABLE events ADD COLUMN recorded_ms INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE runs ADD COLUMN initial_approval BLOB",
+        "UPDATE runs SET initial_approval=approval",
     ),
 }
 

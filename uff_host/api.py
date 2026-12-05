@@ -93,6 +93,7 @@ def resource_lock(resource):
 class Station:
     def __init__(self, config, native=None):
         path = Path(config).resolve(strict=True)
+        self.config_path = path
         data = json.loads(path.read_text(encoding="utf-8"))
         self.policy = (path.parent / data["policy"]).resolve()
         self.interlock = data.get("interlock")

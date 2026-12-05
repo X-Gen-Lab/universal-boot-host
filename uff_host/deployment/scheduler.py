@@ -200,6 +200,13 @@ class Scheduler:
         # Encoding a long client task ID into a fixed-length registry key avoids delimiter collisions.
         return sha256(f"{run_id}:{task_id}".encode()).hexdigest()
 
+    def poll(self, timeout=0):
+        """Advance the coordinator and optionally wait for a device journal request."""
+        self._own_thread()
+        self.step()
+        if timeout:
+            self._write_journal(timeout=timeout)
+
     def step(self):
         """Observe finished workers and dispatch up to the configured bounded capacity."""
         self._own_thread()
@@ -214,6 +221,10 @@ class Scheduler:
                     self.store.set_run_state(run_id, RunState.PAUSED, reason="workers at checkpoints")
                 continue
             if state != RunState.RUNNING:
+                continue
+            if self.store.approval(run_id).expires_at <= self.store.now():
+                if not any(key[0] == run_id for key in self.active):
+                    self.store.set_run_state(run_id, RunState.BLOCKED, reason="deployment approval expired")
                 continue
             self._advance(run_id, plan)
             self._settle(run_id)
