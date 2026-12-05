@@ -1,6 +1,6 @@
 """Transactional Station Store schema migrations."""
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 MIGRATIONS = {
     1: (
@@ -66,6 +66,14 @@ MIGRATIONS = {
         """CREATE TABLE task_waits (
             run TEXT NOT NULL, task TEXT NOT NULL, resume_at INTEGER NOT NULL,
             PRIMARY KEY(run, task), FOREIGN KEY(run, task) REFERENCES tasks(run, id))""",
+    ),
+    4: (
+        """CREATE TABLE fleet_authority (
+            token TEXT PRIMARY KEY NOT NULL, baseline BLOB NOT NULL, bound INTEGER NOT NULL)""",
+        """CREATE TABLE fleet_releases (
+            run TEXT PRIMARY KEY NOT NULL REFERENCES runs(id), sequence BLOB NOT NULL UNIQUE,
+            manifest TEXT NOT NULL, artifact TEXT NOT NULL, fleet TEXT NOT NULL,
+            phase TEXT NOT NULL, predecessor TEXT REFERENCES fleet_releases(run))""",
     ),
 }
 
