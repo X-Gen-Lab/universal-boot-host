@@ -60,15 +60,15 @@ class NativeDeviceExecutor:
                 raise TaskBlocked("Native flash requires a dedicated regular file")
         topology = _digest({name: ep.resource() for name, ep in station.endpoints.items()})
         policy = Deployment.load(station.policy)
-        target_keys = {}
-        for target, info in policy.targets.items():
-            target_keys[target] = {
-                kid: sha256(policy.key(info["keys"], int(kid))).hexdigest()
-                for kid, key in info["keys"].items() if key["revoked"] is False
-            }
+        def key_digests(ring):
+            return {kid: sha256(policy.key(ring, int(kid))).hexdigest()
+                    for kid, key in (ring or {}).items() if key["revoked"] is False}
+
+        target_keys = {target: key_digests(info["keys"]) for target, info in policy.targets.items()}
         config = _digest({
             "station": _file_digest(self.station_path), "policy": _file_digest(station.policy),
             "native": _file_digest(self.native), "target_keys": target_keys,
+            "release_keys": key_digests(policy.release_keys),
             "endpoints": {name: {"address": ep.address, "options": ep.options}
                           for name, ep in station.endpoints.items()},
             "target_policy": policy.targets,
@@ -92,9 +92,7 @@ class NativeDeviceExecutor:
             strategy = observed["capabilities"]["strategy"]
             if strategy == "DIRECT" and not direct:
                 raise TaskBlocked("Direct strategy requires explicit maintenance approval")
-            identity = observed["identity"]
-            devices.append(DeviceRef(station.instance, "native", target, target, identity["hardware_revision"],
-                                     _digest({"device": identity, "strategy": strategy})))
+            devices.append(self._device_ref(station, target, observed))
             jobs.append(JobSpec(target, target, artifact, fields["manifest_digest"]))
             resources.extend(channels)
             prior = None
@@ -108,6 +106,13 @@ class NativeDeviceExecutor:
             "independent", tuple(devices), tuple(resources), tuple(jobs), tuple(tasks),
             permissions=(DIRECT,) if direct else (),
         )
+
+    @staticmethod
+    def _device_ref(station, target, snapshot):
+        identity = snapshot["identity"]
+        strategy = snapshot["capabilities"]["strategy"]
+        return DeviceRef(station.instance, "native", target, target, identity["hardware_revision"],
+                         _digest({"device": identity, "strategy": strategy}))
 
     @contextmanager
     def _write_scope(self, station_id):
@@ -132,23 +137,36 @@ class NativeDeviceExecutor:
                 self.project_id, station.instance, self.revision, config, topology,
                 "native-stages-1", "independent", None):
             raise TaskBlocked("staged deployment binding changed")
+        job = self._device_job(scheduler, task, attempt)
+        device = next(device for device in plan.devices if device.device_id == job.device_id)
+        with self.workspace.snapshot(job.artifact_digest) as path:
+            fields = authorize_image(path, station.policy, device.role)
+            return self._run_device(scheduler, station, plan, task, attempt, pause, path, fields)
+
+    @staticmethod
+    def _device_job(scheduler, task, attempt):
         if task.operation not in STAGES or task.job_id is None:
             raise TaskBlocked("unsupported device task")
-        job = scheduler.store.device_job(attempt.run_id, task.job_id)
+        return scheduler.store.device_job(attempt.run_id, task.job_id)
+
+    def _run_device(self, scheduler, station, plan, task, attempt, pause, path, fields, *, guard=None):
+        job = self._device_job(scheduler, task, attempt)
         device = next(device for device in plan.devices if device.device_id == job.device_id)
         channels = _resources(station.endpoints[device.role])
-        journal = _DeviceJournal(scheduler, attempt, job, channels)
+        journal = _DeviceJournal(scheduler, attempt, job, channels, guard=guard)
         try:
             journal.check_lease()
-            with self.workspace.snapshot(job.artifact_digest) as path, station.session(device.role) as client:
+            with station.session(device.role) as client:
                 client.pause_requested = pause
-                fields = authorize_image(path, station.policy, device.role)
                 observed = query(client)
                 preflight(observed, fields, path.stat().st_size)
                 strategy = observed["capabilities"]["strategy"]
                 if (fields["manifest_digest"] != job.manifest_digest
                         or _digest({"device": observed["identity"], "strategy": strategy}) != device.identity_digest):
                     raise TaskBlocked("artifact or device identity changed")
+                if guard is not None and (strategy == "DIRECT"
+                                          or not observed["capabilities"]["preserves_active_during_download"]):
+                    raise TaskBlocked("device cannot safely prepare a Protected Fleet release")
                 if strategy == "DIRECT" and DIRECT not in plan.permissions:
                     raise TaskBlocked("Direct strategy lacks maintenance approval")
                 if pause():
@@ -236,13 +254,14 @@ class NativeDeviceExecutor:
 class _DeviceJournal:
     """A staged worker writes via the active coordinator before touching the device."""
 
-    def __init__(self, scheduler, attempt, job, channels):
+    def __init__(self, scheduler, attempt, job, channels, *, guard=None):
         self.scheduler = scheduler
         self.store = scheduler.store
         self.attempt = attempt
         self.job = job
         self.device = "device/" + job.device_id
         self.transport, self.power = (resource.id for resource in channels)
+        self.guard = guard
 
     def _write(self, action):
         def apply(db, lease):
@@ -250,6 +269,8 @@ class _DeviceJournal:
             for key, mode in ((self.device, Mode.EXCLUSIVE), (self.transport, Mode.EXCLUSIVE),
                               (self.power, Mode.SHARED)):
                 arbiter._require_claim(db, lease, key, mode)
+            if self.guard is not None:
+                self.guard(db)
             return action(db, lease)
         return self.scheduler.journal(self.attempt, apply)
 
@@ -306,6 +327,8 @@ class _DeviceJournal:
             if self._has(db, "device_verified"):
                 return
             self._event(db, "device_verified", {"transaction": self.job.transaction, **fields})
+            if self.guard is not None:
+                return
             arbiter = self.scheduler.arbiter
             arbiter._clear_transaction(db, lease, self.device, self.job.transaction.to_bytes(8, "big"),
                                        self.attempt.id)

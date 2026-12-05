@@ -111,7 +111,10 @@ def reconcile(bundle, path, open_device, interlock, *, replace_held=False, on_ch
     ownership between passes; this routine never originates APP confirmation.
     """
     path = Path(path)
+    from .api import reject_managed_fleet
+
     with FileLock(str(path) + ".lock"):
+        reject_managed_fleet(path)
         state = load_state(path)
 
         def commit():

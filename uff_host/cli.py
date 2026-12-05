@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 from .api import Station
+from .deployment import commands
 from .jobs import DeploymentService
 from .runtime import RuntimeStore
 from uff_tools.api import verify_release
@@ -28,13 +29,16 @@ def main(argv=None):
     cmd.add_argument("digest")
     cmd.add_argument("--confirm-binding", action="store_true")
     ops.add_parser("report").add_argument("job")
+    commands.add_commands(ops)
     argv = p.parse_args(argv)
     try:
         ws = RuntimeStore(argv.workspace)
         station = Station(argv.station, argv.native)
         jobs = DeploymentService(ws, station)
         rc = 0
-        if argv.op == "import":
+        if argv.op in {"fleet-plan", "fleet-run", "fleet-resume"}:
+            result, rc = commands.execute(argv, ws, station)
+        elif argv.op == "import":
             result = {
                 "digest": ws.import_file(
                     argv.path, validate_release=lambda path: verify_release(path, station.policy)
