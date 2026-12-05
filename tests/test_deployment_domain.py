@@ -221,3 +221,25 @@ os._exit(19)
         self.assertEqual(legacy_records(self.store), rows)
         with self.assertRaisesRegex(StationStoreError, "separate"):
             StationStore(old.db, "station")
+
+
+class StudioProjectionContractTests(unittest.TestCase):
+    def test_project_history_timestamped_events_and_exact_approval_renewal(self):
+        with TemporaryDirectory() as directory:
+            clock = [INSTANT]
+            store = StationStore(Path(directory) / "station.db", "station", clock=lambda: clock[0])
+            value = plan()
+            run = store.submit(value, approval(value), "history")
+            self.assertEqual(store.runs("project"), (run,))
+            self.assertEqual(store.runs("another-project"), ())
+            store.set_run_state(run.id, RunState.RUNNING, reason="approved")
+            store.set_run_state(run.id, RunState.PAUSED, reason="pause")
+            clock[0] += 10
+            fresh = replace(approval(value), expires_at=INSTANT + 2000)
+            with self.assertRaises(InvalidPlan):
+                store.renew_approval(run.id, replace(fresh, plan_digest="2" * 64))
+            store.renew_approval(run.id, fresh)
+            self.assertEqual(store.approval(run.id), fresh)
+            self.assertEqual(store.submit(value, approval(value), "history").id, run.id)
+            event, = store.events(run.id, after=3)
+            self.assertEqual((event.kind, event.recorded_ms), ("approval_renewed", (INSTANT + 10) * 1000))

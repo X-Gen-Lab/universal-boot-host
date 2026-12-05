@@ -69,8 +69,7 @@ def execute(argv, workspace, station):
             scheduler.start(run_id)
         deadline = monotonic() + argv.wait_seconds
         while store.run(run_id).state in {RunState.RUNNING, RunState.PAUSING} and monotonic() < deadline:
-            scheduler.step()
-            scheduler._write_journal(timeout=0.04)
+            scheduler.poll(timeout=0.04)
     state = store.run(run_id).state
     result = {"run_id": run_id, "state": state, "fleet_state": fleet.release_state(store, run_id),
               "tasks": store.task_states(run_id)}

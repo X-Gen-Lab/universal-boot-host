@@ -339,6 +339,7 @@ class DeploymentEvent:
     job_id: str | None
     attempt_id: str | None
     payload_json: bytes
+    recorded_ms: int = 0
 
     @property
     def payload(self):

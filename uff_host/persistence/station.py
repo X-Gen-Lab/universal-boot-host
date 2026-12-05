@@ -82,9 +82,9 @@ class StationStore:
 
     def _append(self, db, run_id, kind, payload, task=None, attempt=None, job=None):
         db.execute(
-            """INSERT INTO events
-                SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ? FROM events WHERE run=?""",
-            (run_id, kind, task, job, attempt, encode(payload), run_id),
+            """INSERT INTO events (run,seq,kind,task,job,attempt,payload,recorded_ms)
+                SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, ? FROM events WHERE run=?""",
+            (run_id, kind, task, job, attempt, encode(payload), int(self.clock() * 1000), run_id),
         )
 
     def submit(self, plan: DeploymentPlan, approval: Approval, request_key: str) -> DeploymentRun:
@@ -95,7 +95,7 @@ class StationStore:
             existing = db.execute("SELECT * FROM runs WHERE project=? AND request_key=?",
                                   (plan.project_id, request_key)).fetchone()
             if existing is not None:
-                if (existing["plan_digest"], existing["approval"]) != (plan.digest, approval.canonical_bytes()):
+                if (existing["plan_digest"], existing["initial_approval"]) != (plan.digest, approval.canonical_bytes()):
                     raise StationStoreError("submission key already used with different input")
                 return self._run(existing)
             now = self.now()
@@ -103,9 +103,10 @@ class StationStore:
             frozen = plan.canonical_bytes()
             run_id = uuid4().hex
             db.execute("INSERT OR IGNORE INTO plans VALUES (?,?)", (plan.digest, frozen))
-            db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?)",
+            db.execute("""INSERT INTO runs (id,project,request_key,plan_digest,approval,state,created_at,initial_approval)
+                         VALUES (?,?,?,?,?,?,?,?)""",
                        (run_id, plan.project_id, request_key, plan.digest,
-                        approval.canonical_bytes(), RunState.CREATED, now))
+                        approval.canonical_bytes(), RunState.CREATED, now, approval.canonical_bytes()))
             db.executemany("INSERT INTO device_jobs VALUES (?,?,?,?,?,NULL,NULL)",
                            ((run_id, job.id, job.device_id, job.artifact_digest, job.manifest_digest)
                             for job in plan.jobs))
@@ -120,6 +121,32 @@ class StationStore:
     def run(self, run_id):
         with self._connection() as db:
             return self._run(self._row(db, "SELECT * FROM runs WHERE id=?", (run_id,), "run"))
+
+    def runs(self, project_id):
+        identifier(project_id)
+        with self._connection() as db:
+            return tuple(self._run(row) for row in db.execute(
+                "SELECT * FROM runs WHERE project=? ORDER BY created_at DESC, rowid DESC", (project_id,)))
+
+    def approval(self, run_id):
+        with self._connection() as db:
+            row = self._row(db, "SELECT approval FROM runs WHERE id=?", (run_id,), "run")
+            fields = json.loads(row["approval"])
+            fields["permissions"] = tuple(fields["permissions"])
+            return Approval(**fields)
+
+    def renew_approval(self, run_id, approval):
+        plan = self.plan(run_id)
+        with self._connection(write=True) as db:
+            row = self._row(db, "SELECT * FROM runs WHERE id=?", (run_id,), "run")
+            if row["state"] not in {RunState.RUNNING, RunState.PAUSED, RunState.BLOCKED}:
+                raise StationStoreError("approval can only be renewed on an active deployment")
+            if db.execute("SELECT 1 FROM attempts WHERE run=? AND outcome IS NULL", (run_id,)).fetchone():
+                raise StationStoreError("pause active attempts before renewing approval")
+            approval.validate(plan, self.now())
+            db.execute("UPDATE runs SET approval=? WHERE id=?", (approval.canonical_bytes(), run_id))
+            self._append(db, run_id, "approval_renewed",
+                         {"operator": approval.operator_id, "expires_at": approval.expires_at})
 
     def plan(self, run_id):
         with self._connection() as db:
@@ -140,7 +167,7 @@ class StationStore:
         integer(after)
         with self._connection() as db:
             return tuple(DeploymentEvent(row["run"], row["seq"], row["kind"], row["task"], row["job"],
-                                         row["attempt"], row["payload"])
+                                         row["attempt"], row["payload"], row["recorded_ms"])
                          for row in db.execute("SELECT * FROM events WHERE run=? AND seq>? ORDER BY seq",
                                                (run_id, after)))
 
