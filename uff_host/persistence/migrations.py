@@ -1,6 +1,6 @@
 """Transactional Station Store schema migrations."""
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 MIGRATIONS = {
     1: (
@@ -39,6 +39,28 @@ MIGRATIONS = {
             project TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL,
             original_id TEXT NOT NULL, canonical BLOB NOT NULL,
             needs_review INTEGER NOT NULL, PRIMARY KEY(project, source, kind, original_id))""",
+    ),
+    2: (
+        """CREATE TABLE coordinator (generation INTEGER NOT NULL)""",
+        """INSERT INTO coordinator VALUES (0)""",
+        """CREATE TABLE resources (
+            id TEXT PRIMARY KEY NOT NULL, mode TEXT NOT NULL, capacity INTEGER NOT NULL)""",
+        """CREATE TABLE resource_requests (
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+            owner TEXT NOT NULL, claims BLOB NOT NULL, priority INTEGER NOT NULL,
+            created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)""",
+        """CREATE TABLE leases (
+            id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL, claims BLOB NOT NULL,
+            generation INTEGER NOT NULL)""",
+        """CREATE TABLE device_owners (
+            device TEXT PRIMARY KEY NOT NULL REFERENCES resources(id),
+            owner TEXT NOT NULL, transaction_id BLOB)""",
+        """CREATE TABLE resource_evidence (
+            sequence INTEGER PRIMARY KEY, generation INTEGER NOT NULL, kind TEXT NOT NULL,
+            owner TEXT NOT NULL, resource TEXT NOT NULL, evidence TEXT NOT NULL)""",
+        """CREATE TABLE hazards (
+            resource TEXT NOT NULL REFERENCES resources(id), owner TEXT NOT NULL,
+            mode TEXT NOT NULL, PRIMARY KEY(resource, owner))""",
     ),
 }
 

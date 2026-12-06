@@ -25,7 +25,7 @@ uff-job = "uff_host.cli:main"
 uff-fleet = "uff_fleet:main"
 
 [tool.setuptools]
-packages = ["uff_host", "uff_host.deployment", "uff_host.persistence"]
+packages = ["uff_host", "uff_host.deployment", "uff_host.persistence", "uff_host.resources"]
 py-modules = ["uff_update", "uff_fleet", "uff_ble"]
 
 [tool.setuptools.dynamic]
