@@ -119,6 +119,7 @@ class Station:
         from .fleet import load_state
 
         with resource_lock("fleet/" + self.instance):
+            reject_managed_fleet(self.journal)
             journal = load_state(self.journal)
             if journal is not None and journal.get("phase") != "COMPLETE":
                 raise Rejected("FLEET_HELD")
@@ -134,6 +135,15 @@ class Station:
         ep = self.endpoints[target]
         with resource_lock(ep.resource()), ep.connect(self.native) as client:
             yield client
+
+
+def managed_fleet_marker(journal):
+    return Path(str(journal) + ".managed")
+
+
+def reject_managed_fleet(journal):
+    if os.path.lexists(managed_fleet_marker(journal)):
+        raise Rejected("FLEET_MANAGED")
 
 
 def query(client):
@@ -205,6 +215,7 @@ def fleet_pass(station, release, on_checkpoint=None):
     from contextlib import ExitStack
 
     with resource_lock("fleet/" + station.instance), ExitStack() as stack:
+        reject_managed_fleet(station.journal)
         for resource in sorted({station.endpoints[n].resource() for n in bundle.order}):
             stack.enter_context(resource_lock(resource))
 

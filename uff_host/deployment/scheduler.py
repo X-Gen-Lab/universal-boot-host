@@ -51,7 +51,7 @@ class Scheduler:
     """A single coordinator thread drives step(), while workers run operation callbacks."""
 
     def __init__(self, store, execute, *, workers=4, retry_limit=3, wait_seconds=120,
-                 make_pool=ThreadPoolExecutor, write_scope=nullcontext):
+                 make_pool=ThreadPoolExecutor, write_scope=nullcontext, failure_held=None):
         self.store = store
         self.execute = execute
         self.workers = integer(workers, 1, 32)
@@ -60,6 +60,7 @@ class Scheduler:
         self.arbiter = ResourceArbiter(store)
         self.make_pool = make_pool
         self.write_scope = write_scope
+        self.failure_held = failure_held
         self.thread = None
         self.runs = {}
         self.active = {}
@@ -355,7 +356,9 @@ class Scheduler:
         if states == {TaskState.SUCCEEDED}:
             self.store.set_run_state(run_id, RunState.COMPLETED, reason="all tasks succeeded")
         elif states <= END_TASK:
-            self.store.set_run_state(run_id, RunState.FAILED, reason="one or more tasks did not succeed")
+            held = self.failure_held is not None and self.failure_held(run_id)
+            outcome = RunState.FAILED_HELD if held else RunState.FAILED
+            self.store.set_run_state(run_id, outcome, reason="one or more tasks did not succeed")
         elif states & BLOCKED_TASK and not states & {TaskState.READY, TaskState.RUNNING, TaskState.WAITING_RESOURCE,
                                                      TaskState.WAITING_DEVICE}:
             self.store.set_run_state(run_id, RunState.BLOCKED, reason="no runnable tasks remain")
