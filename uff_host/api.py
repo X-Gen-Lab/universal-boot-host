@@ -13,6 +13,7 @@ from filelock import FileLock, Timeout
 from uff_tools.api import parse_semver
 from uff_release import Deployment, verify
 
+from .deployment.recovery import observes_transaction, readback_matches
 from .transport import open_client, open_serial
 from .protocol import DeviceError as DeviceError, ProtocolError as ProtocolError
 from .update import TransferPaused as TransferPaused
@@ -152,7 +153,7 @@ def preflight(snapshot, fields, length):
 
 def check_result(client, tid, fields):
     state = client.status()
-    if state["transaction"] != tid or state["manifest_digest"] != fields["manifest_digest"]:
+    if not observes_transaction(state, tid, fields["manifest_digest"]):
         raise Rejected("CONFLICT")
     if state["phase"] in {"RECOVERY", "IDLE"}:
         if state["last_result"] in {"ROLLED_BACK", "ABORTED", "FAILED"}:
@@ -166,10 +167,7 @@ def check_result(client, tid, fields):
     if (
         result != {"transaction": tid, "result": "CONFIRMED"}
         or state["confirmed_manifest_digest"] != fields["manifest_digest"]
-        or any(
-            confirmed[k] != fields[k]
-            for k in ("manifest_digest", "payload_digest", "version", "security_counter")
-        )
+        or not readback_matches(confirmed, fields)
     ):
         raise Rejected("CONFIRMATION")
     return "success"
