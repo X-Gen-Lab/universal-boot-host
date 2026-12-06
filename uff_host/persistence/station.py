@@ -17,23 +17,25 @@ from .migrations import StationStoreError, migrate
 
 RUN_TRANSITIONS = {
     RunState.CREATED: {RunState.RUNNING, RunState.CANCELLED},
-    RunState.RUNNING: {RunState.PAUSED, RunState.BLOCKED, RunState.FAILED, RunState.FAILED_HELD,
+    RunState.RUNNING: {RunState.PAUSING, RunState.PAUSED, RunState.BLOCKED, RunState.FAILED, RunState.FAILED_HELD,
                        RunState.COMPLETED},
+    RunState.PAUSING: {RunState.PAUSED, RunState.BLOCKED},
     RunState.PAUSED: {RunState.RUNNING, RunState.BLOCKED, RunState.FAILED_HELD},
     RunState.BLOCKED: {RunState.RUNNING, RunState.FAILED, RunState.FAILED_HELD},
     RunState.FAILED_HELD: {RunState.BLOCKED},
 }
 TASK_TRANSITIONS = {
-    TaskState.PENDING: {TaskState.READY, TaskState.SKIPPED, TaskState.CANCELLED},
+    TaskState.PENDING: {TaskState.READY, TaskState.PAUSED, TaskState.SKIPPED, TaskState.CANCELLED},
     TaskState.READY: {TaskState.RUNNING, TaskState.WAITING_RESOURCE, TaskState.BLOCKED_SAFETY,
                       TaskState.PAUSED, TaskState.CANCELLED, TaskState.SKIPPED},
     TaskState.WAITING_RESOURCE: {TaskState.READY, TaskState.PAUSED, TaskState.CANCELLED,
-                                 TaskState.BLOCKED_SAFETY, TaskState.SKIPPED},
+                                 TaskState.BLOCKED_SAFETY, TaskState.SKIPPED, TaskState.BLOCKED},
     TaskState.RUNNING: {TaskState.SUCCEEDED, TaskState.FAILED, TaskState.WAITING_DEVICE,
                         TaskState.PAUSED, TaskState.RECOVERING, TaskState.BLOCKED,
                         TaskState.BLOCKED_SAFETY},
     TaskState.WAITING_DEVICE: {TaskState.READY, TaskState.PAUSED, TaskState.BLOCKED},
-    TaskState.PAUSED: {TaskState.READY, TaskState.CANCELLED, TaskState.BLOCKED},
+    TaskState.PAUSED: {TaskState.PENDING, TaskState.READY, TaskState.WAITING_DEVICE,
+                       TaskState.CANCELLED, TaskState.BLOCKED},
     TaskState.RECOVERING: {TaskState.READY, TaskState.BLOCKED, TaskState.BLOCKED_SAFETY},
     TaskState.BLOCKED: {TaskState.READY, TaskState.FAILED},
     TaskState.BLOCKED_SAFETY: {TaskState.READY, TaskState.BLOCKED},
@@ -154,7 +156,7 @@ class StationStore:
             if state == RunState.COMPLETED and db.execute(
                     "SELECT 1 FROM tasks WHERE run=? AND state!=?", (run_id, TaskState.SUCCEEDED)).fetchone():
                 raise StationStoreError("all tasks must succeed before completing the run")
-            if state != RunState.RUNNING and db.execute(
+            if state not in {RunState.RUNNING, RunState.PAUSING} and db.execute(
                     "SELECT 1 FROM tasks WHERE run=? AND state=?", (run_id, TaskState.RUNNING)).fetchone():
                 raise StationStoreError("a task still has an active attempt")
             db.execute("UPDATE runs SET state=? WHERE id=?", (state, run_id))
@@ -201,18 +203,21 @@ class StationStore:
     def start_attempt(self, run_id, task_id, generation):
         integer(generation, 1)
         with self._connection(write=True) as db:
-            run = self._row(db, "SELECT * FROM runs WHERE id=?", (run_id,), "run")
-            now = self.now()
-            if run["state"] != RunState.RUNNING or json.loads(run["approval"])["expires_at"] <= now:
-                raise StationStoreError("dispatch requires an approved running deployment")
-            task = self._task(db, run_id, task_id)
-            if task["state"] != TaskState.READY:
-                raise StationStoreError("only ready tasks can start an attempt")
-            attempt = Attempt(run_id, task_id, uuid4().hex, generation, now)
-            db.execute("INSERT INTO attempts VALUES (?,?,?,?,?,NULL)",
-                       (run_id, task_id, attempt.id, generation, now))
-            self._move_task(db, task, TaskState.RUNNING, "dispatched", attempt_id=attempt.id)
-            return attempt
+            return self._start_attempt(db, run_id, task_id, generation)
+
+    def _start_attempt(self, db, run_id, task_id, generation):
+        run = self._row(db, "SELECT * FROM runs WHERE id=?", (run_id,), "run")
+        now = self.now()
+        if run["state"] != RunState.RUNNING or json.loads(run["approval"])["expires_at"] <= now:
+            raise StationStoreError("dispatch requires an approved running deployment")
+        task = self._task(db, run_id, task_id)
+        if task["state"] != TaskState.READY:
+            raise StationStoreError("only ready tasks can start an attempt")
+        attempt = Attempt(run_id, task_id, uuid4().hex, generation, now)
+        db.execute("INSERT INTO attempts VALUES (?,?,?,?,?,NULL)",
+                   (run_id, task_id, attempt.id, generation, now))
+        self._move_task(db, task, TaskState.RUNNING, "dispatched", attempt_id=attempt.id)
+        return attempt
 
     def finish_attempt(self, attempt, state, *, reason, evidence=()):
         state = TaskState(state)
