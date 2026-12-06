@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from hashlib import file_digest, sha256
 import json
 from pathlib import Path
+from time import monotonic
 
 from uff_release import Deployment
 from uff_tools.api import authorize_image
@@ -158,6 +159,7 @@ class NativeDeviceExecutor:
             journal.check_lease()
             with station.session(device.role) as client:
                 client.pause_requested = pause
+                client.on_event = journal.progress
                 observed = query(client)
                 preflight(observed, fields, path.stat().st_size)
                 strategy = observed["capabilities"]["strategy"]
@@ -262,6 +264,15 @@ class _DeviceJournal:
         self.device = "device/" + job.device_id
         self.transport, self.power = (resource.id for resource in channels)
         self.guard = guard
+        self.last_progress = 0.0
+
+    def progress(self, kind, data):
+        if kind != "progress":
+            return
+        now = monotonic()
+        if now - self.last_progress >= 0.15 or data["committed"] == data["total"]:
+            self.last_progress = now
+            self._write(lambda db, _: self._event(db, "device_progress", data))
 
     def _write(self, action):
         def apply(db, lease):
