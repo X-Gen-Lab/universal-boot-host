@@ -4,11 +4,12 @@ Phase 3 exercises this interface with simulated operations. Hardware admission
 and device evidence remain the responsibility of a later executor.
 """
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
+from queue import Empty, Queue
 from threading import Event, get_ident
 
 from .models import Evidence, Mode, Resource, ResourceClaim, RunState, TaskState, integer
@@ -18,6 +19,10 @@ from ..resources.arbiter import ResourceArbiter
 END_TASK = {TaskState.SUCCEEDED, TaskState.FAILED, TaskState.SKIPPED, TaskState.CANCELLED}
 BLOCKED_TASK = {TaskState.BLOCKED, TaskState.BLOCKED_SAFETY, TaskState.RECOVERING}
 END_RUN = {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.FAILED_HELD}
+
+
+class TaskBlocked(Exception):
+    """A task cannot safely proceed until it is reconciled."""
 
 
 class TaskPaused(Exception):
@@ -46,7 +51,7 @@ class Scheduler:
     """A single coordinator thread drives step(), while workers run operation callbacks."""
 
     def __init__(self, store, execute, *, workers=4, retry_limit=3, wait_seconds=120,
-                 make_pool=ThreadPoolExecutor):
+                 make_pool=ThreadPoolExecutor, write_scope=nullcontext):
         self.store = store
         self.execute = execute
         self.workers = integer(workers, 1, 32)
@@ -54,15 +59,17 @@ class Scheduler:
         self.wait_seconds = integer(wait_seconds, 1, 3600)
         self.arbiter = ResourceArbiter(store)
         self.make_pool = make_pool
+        self.write_scope = write_scope
         self.thread = None
         self.runs = {}
         self.active = {}
+        self._journal_requests = Queue()
 
     @contextmanager
     def open(self):
         if self.thread is not None:
             raise StationStoreError("scheduler already open")
-        with self.arbiter.coordinate(), self.make_pool(max_workers=self.workers) as pool:
+        with self.write_scope(), self.arbiter.coordinate(), self.make_pool(max_workers=self.workers) as pool:
             self.thread, self.pool = get_ident(), pool
             try:
                 self.store.recover_interrupted(self.arbiter.generation)
@@ -71,12 +78,41 @@ class Scheduler:
                 try:
                     for work in self.active.values():
                         work.pause.set()
+                    while any(not work.future.done() for work in self.active.values()):
+                        self._write_journal(timeout=0.05)
                     pool.shutdown(wait=True)
                     self._collect()
                 finally:
                     self.thread = None
                     self.runs.clear()
                     self.active.clear()
+
+    def journal(self, attempt, write):
+        """Submit one durable action from the active device worker to the coordinator."""
+        if self.thread is None or self.thread == get_ident():
+            raise StationStoreError("journal requires an active worker")
+        reply = Future()
+        self._journal_requests.put((attempt, write, reply))
+        return reply.result()
+
+    def _write_journal(self, timeout=0):
+        for _ in range(self.workers):
+            try:
+                attempt, write, reply = self._journal_requests.get(timeout=timeout)
+            except Empty:
+                return
+            timeout = 0
+            try:
+                work = self.active.get((attempt.run_id, attempt.task_id))
+                if work is None or work.attempt != attempt or work.lease is None:
+                    raise StationStoreError("journal request has no active device lease")
+                with self.store._connection(write=True) as db:
+                    self.arbiter._verify_generation(db)
+                    value = write(db, work.lease)
+            except Exception as exc:
+                reply.set_exception(exc)
+            else:
+                reply.set_result(value)
 
     def _own_thread(self):
         if self.thread != get_ident():
@@ -134,10 +170,10 @@ class Scheduler:
         with self.store._connection(write=True) as db:
             task = self.store._task(db, run_id, task_id)
             state = TaskState(task["state"])
-            if state == TaskState.RECOVERING and not evidence:
-                raise StationStoreError("interrupted task needs reconciliation evidence")
-            if state not in {TaskState.PAUSED, TaskState.RECOVERING}:
-                raise StationStoreError("task is not paused or recovering")
+            if state in {TaskState.RECOVERING, TaskState.BLOCKED} and not evidence:
+                raise StationStoreError("interrupted or blocked task needs reconciliation evidence")
+            if state not in {TaskState.PAUSED, TaskState.RECOVERING, TaskState.BLOCKED}:
+                raise StationStoreError("task is not paused, blocked or recovering")
             waiting = db.execute("SELECT 1 FROM task_waits WHERE run=? AND task=?", (run_id, task_id)).fetchone()
             if waiting and state == TaskState.PAUSED:
                 next_state = TaskState.WAITING_DEVICE
@@ -166,6 +202,7 @@ class Scheduler:
     def step(self):
         """Observe finished workers and dispatch up to the configured bounded capacity."""
         self._own_thread()
+        self._write_journal()
         self._collect()
         for run_id, plan in tuple(self.runs.items()):
             state = self.store.run(run_id).state
@@ -292,6 +329,8 @@ class Scheduler:
                     raise ValueError("expected a task result")
             except TaskPaused:
                 state, reason = TaskState.PAUSED, "safe checkpoint"
+            except TaskBlocked as exc:
+                state, reason = TaskState.BLOCKED, str(exc)
             except Exception as exc:
                 state, reason = TaskState.FAILED, type(exc).__name__
             self._finish(active.attempt, active.lease, state, reason, evidence, delay)
