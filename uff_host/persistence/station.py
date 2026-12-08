@@ -1,6 +1,7 @@
 """Persist deployment intent and state without opening device connections."""
 
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import sqlite3
@@ -13,6 +14,7 @@ from ..deployment.models import (
     Approval, Attempt, DeploymentEvent, DeploymentPlan, DeviceJob, Evidence, RunState, TaskState,
     DeploymentRun, encode, identifier, integer,
 )
+from .journal import JournalQuery, read_entries
 from .migrations import StationStoreError, migrate
 
 RUN_TRANSITIONS = {
@@ -42,12 +44,23 @@ TASK_TRANSITIONS = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class RunSnapshot:
+    state: RunState
+    expires_at: int
+    release_state: str | None
+    task_states: dict[str, TaskState]
+    cursor: int
+    events: tuple[DeploymentEvent, ...]
+
+
 class StationStore:
     def __init__(self, path, station_id, *, clock=time):
         self.station_id = identifier(station_id)
         self.path = Path(path).resolve()
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.clock = clock
+        self._read_only = False
         with FileLock(str(self.path) + ".schema.lock", timeout=10, mode=0o600):
             if not self.path.exists():
                 self.path.touch(mode=0o600, exist_ok=False)
@@ -56,12 +69,29 @@ class StationStore:
             with self._connection() as db:
                 db.execute("PRAGMA journal_mode=WAL")
 
+    @classmethod
+    def open_readonly(cls, path, station_id):
+        """Open an existing station journal without initialization, migration or scheduler locks."""
+        store = cls.__new__(cls)
+        store.station_id = identifier(station_id)
+        store.path = Path(path).resolve()
+        store.clock = time
+        store._read_only = True
+        with store._connection() as db:
+            if not db.execute("SELECT 1 FROM station WHERE id=?", (store.station_id,)).fetchone():
+                raise StationStoreError("journal belongs to another station")
+        return store
+
     @contextmanager
     def _connection(self, *, write=False):
-        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+        if self._read_only and write:
+            raise StationStoreError("read-only station journal")
+        path = self.path.as_uri() + "?mode=ro" if self._read_only else self.path
+        with closing(sqlite3.connect(path, uri=self._read_only, timeout=10)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
-            db.execute("PRAGMA synchronous=FULL")
+            if not self._read_only:
+                db.execute("PRAGMA synchronous=FULL")
             if write:
                 db.execute("BEGIN IMMEDIATE")
             yield db
@@ -128,6 +158,39 @@ class StationStore:
             return tuple(self._run(row) for row in db.execute(
                 "SELECT * FROM runs WHERE project=? ORDER BY created_at DESC, rowid DESC", (project_id,)))
 
+    def run_for_request(self, project_id, request_key):
+        """Find a submitted run by its scoped idempotency key."""
+        with self._connection() as db:
+            row = db.execute("SELECT * FROM runs WHERE project=? AND request_key=?",
+                             (identifier(project_id), identifier(request_key))).fetchone()
+            return self._run(row) if row else None
+
+    def request_key(self, project_id, run_id):
+        with self._connection() as db:
+            return self._row(db, "SELECT request_key FROM runs WHERE project=? AND id=?",
+                             (identifier(project_id), identifier(run_id)), "run")["request_key"]
+
+    def journal(self, project_id, query=JournalQuery()):
+        """Return a newest-first page. Cursors are scoped to this station database."""
+        with self._connection() as db:
+            return read_entries(db, query, identifier(project_id))
+
+    def snapshot(self, project_id, run_id, *, after=0):
+        """Read a mutually consistent run, task, safety and journal view."""
+        integer(after)
+        with self._connection() as db:
+            db.execute("BEGIN")
+            run = self._row(db, "SELECT state,approval FROM runs WHERE project=? AND id=?",
+                            (identifier(project_id), identifier(run_id)), "run")
+            cursor, = db.execute("SELECT COALESCE(MAX(seq),0) FROM events WHERE run=?", (run_id,)).fetchone()
+            events = self._events(db, run_id, after)
+            tasks = {row["id"]: TaskState(row["state"]) for row in db.execute(
+                "SELECT id,state FROM tasks WHERE run=?", (run_id,)
+            )}
+            release = db.execute("SELECT phase FROM fleet_releases WHERE run=?", (run_id,)).fetchone()
+            return RunSnapshot(RunState(run["state"]), json.loads(run["approval"])["expires_at"],
+                               release["phase"] if release else None, tasks, cursor, events)
+
     def approval(self, run_id):
         with self._connection() as db:
             row = self._row(db, "SELECT approval FROM runs WHERE id=?", (run_id,), "run")
@@ -166,10 +229,14 @@ class StationStore:
     def events(self, run_id, after=0):
         integer(after)
         with self._connection() as db:
-            return tuple(DeploymentEvent(row["run"], row["seq"], row["kind"], row["task"], row["job"],
-                                         row["attempt"], row["payload"], row["recorded_ms"])
-                         for row in db.execute("SELECT * FROM events WHERE run=? AND seq>? ORDER BY seq",
-                                               (run_id, after)))
+            return self._events(db, run_id, after)
+
+    @staticmethod
+    def _events(db, run_id, after):
+        return tuple(DeploymentEvent(row["run"], row["seq"], row["kind"], row["task"], row["job"],
+                                     row["attempt"], row["payload"], row["recorded_ms"])
+                     for row in db.execute("SELECT * FROM events WHERE run=? AND seq>? ORDER BY seq",
+                                           (run_id, after)))
 
     def set_run_state(self, run_id, state, *, reason):
         state = RunState(state)

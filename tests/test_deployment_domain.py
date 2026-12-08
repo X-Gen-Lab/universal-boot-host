@@ -243,3 +243,47 @@ class StudioProjectionContractTests(unittest.TestCase):
             self.assertEqual(store.submit(value, approval(value), "history").id, run.id)
             event, = store.events(run.id, after=3)
             self.assertEqual((event.kind, event.recorded_ms), ("approval_renewed", (INSTANT + 10) * 1000))
+
+
+class PublicJournalTests(unittest.TestCase):
+    def test_readonly_snapshot_and_request_lookup_are_project_scoped(self):
+        from uff_host.persistence.journal import JournalQuery
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "station.sqlite"
+            store = StationStore(path, "station", clock=lambda: INSTANT)
+            first = plan()
+            second = replace(first, project_id="other")
+            run = store.submit(first, approval(first), "client-request")
+            other = store.submit(second, approval(second), "client-request")
+            observer = StationStore.open_readonly(path, "station")
+            self.assertEqual(observer.run_for_request("project", "client-request"), run)
+            self.assertEqual(observer.request_key("other", other.id), "client-request")
+            with self.assertRaises(StationStoreError):
+                observer.request_key("project", other.id)
+            with self.assertRaises(StationStoreError):
+                observer.snapshot("project", other.id)
+            with self.assertRaises(StationStoreError):
+                StationStore.open_readonly(path, "wrong-station")
+            with self.assertRaises(StationStoreError):
+                observer.set_run_state(run.id, RunState.RUNNING, reason="observer")
+            self.assertEqual([e.subject for e in observer.journal("project", JournalQuery(limit=1))], [run.id])
+            store.set_run_state(run.id, RunState.RUNNING, reason="start")
+            frame = observer.snapshot("project", run.id, after=1)
+            self.assertEqual(frame.state, RunState.RUNNING)
+            self.assertEqual(frame.cursor, 2)
+            self.assertEqual([e.sequence for e in frame.events], [2])
+            self.assertEqual(frame.task_states, {"prepare": TaskState.PENDING, "activate": TaskState.PENDING})
+
+    def test_legacy_journal_filters_exact_unsigned_transaction_and_cursor(self):
+        from uff_host.persistence.journal import JournalQuery
+
+        with TemporaryDirectory() as directory:
+            store = RuntimeStore(directory)
+            job = store.create_job("device/board", {"target": "board"})
+            tx = (1 << 64) - 1
+            store.record(job, "blocked", {"transaction": tx})
+            store.record(job, "frame", {"command": 2})
+            row, = store.journal(JournalQuery(target="board", transaction=tx, problems_only=True))
+            self.assertEqual((row.subject, row.sequence, row.payload["transaction"]), (job, 2, tx))
+            self.assertEqual(store.journal(JournalQuery(before=row.cursor, kind="blocked")), ())
