@@ -16,10 +16,10 @@ from .models import (
     RunState, Task, TaskDependency, encode,
 )
 from .recovery import RecoveryAction, ResetObservation, reconcile, require_transaction
+from .transaction import DeviceTransactionEngine
 from .scheduler import RetryLater, Scheduler, TaskBlocked, TaskPaused, TaskResult
 
 DIRECT = "direct-maintenance"
-CHECKPOINT = ("transaction", "phase", "manifest_digest", "confirmed_manifest_digest", "last_result")
 STAGES = ("admit", "prepare", "activate", "reset", "confirm")
 
 
@@ -189,16 +189,11 @@ class NativeDeviceExecutor:
 
     @staticmethod
     def _admit(journal, live, fields):
-        same_image = (live["phase"] == "IDLE" and live["last_result"] == "CONFIRMED"
-                      and live["manifest_digest"] == fields["manifest_digest"])
-        if journal.job.transaction is None and live["phase"] not in {"IDLE", "RECOVERY"}:
-            raise TaskBlocked("unowned device transaction already active")
-        before = {key: live[key] for key in CHECKPOINT}
-        number = live["transaction"] if same_image else live["transaction"] + 1
-        if journal.job.transaction is not None:
+        if journal.job.transaction is None:
+            number, before = DeviceTransactionEngine.admit(live, fields["manifest_digest"])
+        else:
             number, before = journal.job.transaction, json.loads(journal.job.before)
-        if number >= 1 << 64:
-            raise TaskBlocked("device transaction counter exhausted")
+            DeviceTransactionEngine.require_original(live, number, fields["manifest_digest"], before)
         journal.bind(number, before)
         return TaskResult()
 
