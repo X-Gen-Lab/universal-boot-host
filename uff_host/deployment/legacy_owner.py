@@ -41,15 +41,18 @@ def read_projects(path):
     return sources
 
 
-def has_pending(station, workspace):
+def has_pending(station, workspace=None, *, endpoint=None, include_current=True, single_only=False):
     def belongs(row):
-        return (row["state"] not in TERMINAL and
+        if single_only and row["resource"] == "fleet-job/" + station.instance:
+            return False
+        return ((endpoint is None or row["resource"] in {endpoint, "fleet-job/" + station.instance}) and
+                row["state"] not in TERMINAL and
                 (json.loads(row["plan"]).get("instance") == station.instance or
                  row["resource"] == "fleet-job/" + station.instance))
-    if any(belongs(row) for row in workspace.jobs()):
+    if workspace is not None and include_current and any(belongs(row) for row in workspace.jobs()):
         return True
     for entry in read_projects(Path(str(station.journal) + ".projects")):
-        if Path(entry) == workspace.db:
+        if workspace is not None and Path(entry) == workspace.db:
             continue
         with closing(sqlite3.connect(Path(entry).as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row

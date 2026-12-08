@@ -36,6 +36,14 @@ class SiteTests(unittest.TestCase):
         with self.assertRaises(TaskBlocked):
             check("ACTIVATE")
 
+    def test_journal_delay_invalidates_feedback_before_transmission(self):
+        clock = [11]
+        self.engine.clock = lambda: clock[0]
+        journal = SimpleNamespace(check_lease=lambda: None, site_evidence=lambda *args: clock.append(13))
+        self.engine.clock = lambda: clock[-1]
+        with self.assertRaisesRegex(TaskBlocked, "expired"):
+            self.engine.mutation_guard(SimpleNamespace(station_id="cell"), self.endpoint, journal)("WRITE")
+
     def test_shared_can_and_power_map_to_the_same_resources(self):
         second = Endpoint("can", "CAN0", dict(self.endpoint.options, tx=20, rx=21, expected_uid="bb"))
         first_bus, first_power = self.engine.channels(self.endpoint)

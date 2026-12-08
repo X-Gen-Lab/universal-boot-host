@@ -3,7 +3,7 @@
 import json
 import time
 from .api import Rejected, TransferPaused, check_result, fleet_pass, preflight, query, resource_lock
-from .deployment.legacy_owner import finish_project, register_project
+from .deployment.legacy_owner import finish_project, has_pending, register_project
 from .deployment.transaction import DeviceTransactionEngine
 from .runtime import RuntimeStore
 from uff_tools.api import authorize_image, verify_release
@@ -23,6 +23,8 @@ class DeploymentService:
         with self.ws.snapshot(digest) as path, station.session(target) as client:
             fields = authorize_image(path, station.policy, target)
             snapshot = query(client)
+            if station.endpoints[target].kind != "native":
+                snapshot["device_uid"] = client.device_uid()
             preflight(snapshot, fields, path.stat().st_size)
             return dict(
                 **snapshot,
@@ -69,6 +71,10 @@ class DeploymentService:
                 strategy=caps["strategy"],
                 manifest_digest=fields["manifest_digest"],
             )
+            if station.endpoints[target].kind != "native":
+                plan["device_uid"] = client.device_uid()
+                if expected is not None and expected.get("device_uid") != plan["device_uid"]:
+                    raise Rejected("BINDING")
             if expected:
                 if (
                     any(
@@ -83,9 +89,13 @@ class DeploymentService:
                     for k in ("transaction", "phase", "manifest_digest", "last_result")
                 ):
                     raise Rejected("CONFLICT")
+            if has_pending(station, self.ws, endpoint=resource, include_current=False):
+                raise Rejected("PENDING_JOB")
             if resume:
                 row = self.ws.job(resume)
                 saved = json.loads(row["plan"])
+                if station.endpoints[target].kind != "native" and not saved.get("device_uid"):
+                    raise Rejected("LEGACY_UID_REQUIRED")
                 if any(saved.get(k) != v for k, v in plan.items()):
                     raise Rejected("BINDING")
                 if row["state"] in {"success", "aborted", "rolled_back", "failed", "recovery"}:

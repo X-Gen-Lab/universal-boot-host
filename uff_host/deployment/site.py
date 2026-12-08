@@ -1,6 +1,7 @@
 """Qualified station integration point. Providers are installed by the site operator."""
 
 from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 from time import monotonic
 from typing import Protocol
@@ -102,19 +103,33 @@ class SiteDeviceExecutor(DeviceExecutor):
         if self.provider.admit(plan, operation) != self.provider.qualification_digest:
             raise TaskBlocked("site qualification is absent or revoked")
 
-    def mutation_guard(self, plan, endpoint, journal):
+    def _fresh(self, observation):
+        return (isfinite(observation.sampled_at) and isfinite(observation.valid_until)
+                and observation.sampled_at <= self.clock() < observation.valid_until)
+
+    def _feedback(self, station_id, endpoint):
         opt = endpoint.options
-        expected = (plan.station_id, opt["expected_uid"], opt["power_domain"], opt["safety_domain"])
+        expected = (station_id, opt["expected_uid"], opt["power_domain"], opt["safety_domain"])
+        evidence = self.provider.observe(*expected)
+        if (not isinstance(evidence, SiteObservation) or
+            (evidence.station_id, evidence.uid, evidence.power_domain, evidence.safety_domain) != expected
+            or not self._fresh(evidence) or evidence.stable_power is not True or evidence.motion_inhibited is not True
+            or not re.fullmatch("[a-f0-9]{64}", evidence.evidence_digest)):
+            raise TaskBlocked("site power or independent safety feedback is unavailable")
+        return evidence
+
+    def mutation_guard(self, plan, endpoint, journal):
         def check(operation):
             self.authorize(plan, operation)
-            evidence = self.provider.observe(*expected)
-            now = self.clock()
-            if (not isinstance(evidence, SiteObservation) or
-                (evidence.station_id, evidence.uid, evidence.power_domain, evidence.safety_domain) != expected
-                or not evidence.sampled_at <= now < evidence.valid_until
-                or evidence.stable_power is not True or evidence.motion_inhibited is not True
-                or not re.fullmatch("[a-f0-9]{64}", evidence.evidence_digest)):
-                raise TaskBlocked("site power or independent safety feedback is unavailable")
+            evidence = self._feedback(plan.station_id, endpoint)
             journal.check_lease()
             journal.site_evidence(operation, evidence)
+            if not self._fresh(evidence):
+                raise TaskBlocked("site feedback expired before transmission")
         return check
+
+    def verify_release(self, plan, station):
+        self.authorize(plan, "release")
+        samples = [self._feedback(plan.station_id, station.endpoints[role]) for role in plan.release_order]
+        if not all(self._fresh(sample) for sample in samples):
+            raise TaskBlocked("cohort feedback expired before release")

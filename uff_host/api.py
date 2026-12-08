@@ -193,6 +193,8 @@ def fleet_pass(station, release, on_checkpoint=None):
     """Only the explicitly registered station can provide endpoints and an interlock."""
     from .fleet import confirmed, load_state, reconcile, validate_state
 
+    from .deployment.legacy_owner import has_pending
+
     bundle = verify(Path(release), Deployment.load(station.policy))
     argv = station.interlock
     if (
@@ -217,6 +219,8 @@ def fleet_pass(station, release, on_checkpoint=None):
 
     with resource_lock("fleet/" + station.instance), ExitStack() as stack:
         reject_managed_fleet(station.journal)
+        if has_pending(station, single_only=True):
+            raise Rejected("PENDING_JOB")
         for resource in sorted({station.endpoints[n].resource() for n in bundle.order}):
             stack.enter_context(resource_lock(resource))
 

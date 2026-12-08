@@ -17,3 +17,6 @@ The Native and software PTY paths are available through uff-job device-plan, dev
 ## Qualification
 
 Host tests exercise a pair of C Native peers through pySerial PTYs, separate UIDs, one shared power domain and a synthetic independent controller. They cover stage and final readback, lost feedback, wrong UID and conflicting store paths. The reference distribution supplies no physical controller driver or site qualification receipt. H1–H7 require boards, measured power, bus evidence or the actual station as applicable.
+
+
+Legacy physical jobs record an optional UID read on the original session. Resuming or aborting requires the original UID on the current connection. Historical jobs without that observation remain inspectable and block automatic cutover. Inventory every project that used a pre-upgrade station before commissioning its station database.

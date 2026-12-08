@@ -181,6 +181,7 @@ class ProtectedFleetExecutor:
         row = journal.begin_release(records)
         desired, held = _mark(row, "released"), _mark(row, "held")
         if self.interlock.observe() != desired:
+            self.devices.verify_release(journal.plan, station)
             self.interlock.release(desired, held)
         journal.record_release(station)
         return TaskResult()

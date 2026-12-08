@@ -94,6 +94,12 @@ class ProtectedFleetTests(unittest.TestCase):
             RunState.COMPLETED, RunState.FAILED, RunState.FAILED_HELD, RunState.BLOCKED})
 
     def test_site_pty_fleet_preserves_uid_power_hold_and_final_group_readback(self):
+        self.site_fleet(lose_feedback=False)
+
+    def test_site_pty_fleet_holds_on_after_confirm_feedback_loss(self):
+        self.site_fleet(lose_feedback=True)
+
+    def site_fleet(self, *, lose_feedback):
         import tty
         from types import SimpleNamespace
         from uff_host.deployment.fleet import ProtectedFleetExecutor
@@ -126,10 +132,15 @@ class ProtectedFleetTests(unittest.TestCase):
 
         controller = Controller()
         def feedback(station_id, uid, power, safety):
-            return SiteObservation(station_id, uid, power, safety, True, controller.mark["phase"] == "held",
+            lost = lose_feedback and getattr(controller, "releasing", False)
+            return SiteObservation(station_id, uid, power, safety, not lost, controller.mark["phase"] == "held",
                                    9, 11, "a" * 64)
         provider = SimpleNamespace(qualification_digest="b" * 64, admit=lambda *args: "b" * 64,
                                    station_database=self.store.path, observe=feedback)
+        def admit(plan, op):
+            controller.releasing = op == "release"
+            return provider.qualification_digest
+        provider.admit = admit
         engine = SiteDeviceExecutor("project", self.workspace, self.config, revision=1, provider=provider, clock=lambda: 10)
         fleet = ProtectedFleetExecutor(engine, controller)
         plan = fleet.plan(self.release)
@@ -138,6 +149,11 @@ class ProtectedFleetTests(unittest.TestCase):
         with fleet.scheduler(self.store).open() as scheduler:
             run = self.submit(scheduler, plan)
             self.settled(scheduler, run)
+        if lose_feedback:
+            self.assertIn(self.store.run(run).state, {RunState.BLOCKED, RunState.FAILED_HELD})
+            self.assertEqual(controller.mark["phase"], "held")
+            self.assertFalse(any(e.kind == "fleet_released" for e in self.store.events(run)))
+            return
         self.assertEqual(self.store.run(run).state, RunState.COMPLETED)
         self.assertEqual(controller.mark["phase"], "released")
         events = self.store.events(run)

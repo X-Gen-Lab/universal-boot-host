@@ -1,5 +1,8 @@
 """Stage file-backed device deployments through the Host's existing UFF client."""
 
+from contextlib import contextmanager
+from dataclasses import dataclass
+import os
 from hashlib import file_digest, sha256
 import json
 from pathlib import Path
@@ -8,7 +11,7 @@ from time import monotonic
 from uff_release import Deployment
 from uff_tools.api import authorize_image
 
-from ..api import Rejected, Station, preflight, query
+from ..api import Endpoint, Rejected, Station, preflight, query
 from ..update import TransferPaused
 from .models import (
     DeploymentPlan, DeviceRef, Evidence, JobSpec, Mode, Resource, ResourceClaim,
@@ -31,7 +34,7 @@ def _digest(value):
 
 
 def _resources(endpoint):
-    route = endpoint.address if endpoint.kind == "serial" else endpoint.resource()
+    route = getattr(endpoint, "configured_route", endpoint.address) if endpoint.kind == "serial" else endpoint.resource()
     address = sha256(route.encode("utf-8")).hexdigest()
     return Resource(endpoint.kind + "/" + address, Mode.EXCLUSIVE), Resource("power/" + address, Mode.SHARED)
 
@@ -52,6 +55,9 @@ class DeviceExecutor:
 
     def authorize(self, plan, operation):
         """Site providers check qualification; Native and PTY are software fixtures."""
+
+    def verify_release(self, plan, station):
+        self.authorize(plan, "release")
 
     def mutation_guard(self, plan, endpoint, journal):
         return lambda command: journal.check_lease()
@@ -225,6 +231,24 @@ class NativeDeviceExecutor(DeviceExecutor):
         })
         return station, config, topology
 
+@dataclass(frozen=True)
+class _PtyEndpoint(Endpoint):
+    configured_route: str
+    device: int
+    inode: int
+
+    @contextmanager
+    def connect(self, native=None):
+        # Only open the canonical OS-created PTY node. The configured symlink can
+        # change after planning. Check the actual open descriptor before any RPC.
+        with super().connect() as client:
+            descriptor = client.transport.stream.fileno()
+            opened = os.fstat(descriptor)
+            if (opened.st_rdev, opened.st_ino) != (self.device, self.inode):
+                raise TaskBlocked("serial fixture changed during open")
+            yield client
+
+
 class SerialDeviceExecutor(DeviceExecutor):
     """Experimental single-device serial path restricted to local software PTYs."""
 
@@ -236,7 +260,7 @@ class SerialDeviceExecutor(DeviceExecutor):
         station = Station(self.station_path)
         if not station.endpoints:
             raise TaskBlocked("empty serial station")
-        for ep in station.endpoints.values():
+        for target, ep in station.endpoints.items():
             if ep.kind != "serial" or ep.options.get("qualification") != "pty":
                 raise TaskBlocked("serial station requires a qualified provider")
             path = Path(ep.address).resolve(strict=True)
@@ -244,6 +268,9 @@ class SerialDeviceExecutor(DeviceExecutor):
                 raise TaskBlocked("physical serial station requires H1 qualification")
             if not re.fullmatch(r"(?:[0-9a-f]{2}){1,32}", str(ep.options.get("expected_uid", ""))):
                 raise TaskBlocked("serial station requires an expected device UID")
+            node = path.stat()
+            station.endpoints[target] = _PtyEndpoint("serial", str(path), ep.options, ep.address,
+                                                     node.st_rdev, node.st_ino)
         policy = Deployment.load(station.policy)
         keys = {target: {kid: sha256(policy.key(info["keys"], int(kid))).hexdigest()
                          for kid, key in info["keys"].items() if not key["revoked"]}
