@@ -59,6 +59,9 @@ class DeviceSession:
             deadline = time.monotonic() + self.timeout
             try:
                 self.trace("TX", command, attempt=attempt + 1, size=len(raw))
+                guard = getattr(self, "before_mutation", None)
+                if guard is not None and BEGIN <= command <= REBOOT:
+                    guard(command)
                 self.transport.send(raw, deadline)
                 while True:
                     reply, sequence, data = decode(self.transport.receive(deadline))

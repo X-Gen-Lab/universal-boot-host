@@ -3,6 +3,7 @@
 import json
 import time
 from .api import Rejected, TransferPaused, check_result, fleet_pass, preflight, query, resource_lock
+from .deployment.legacy_owner import finish_project, register_project
 from .deployment.transaction import DeviceTransactionEngine
 from .runtime import RuntimeStore
 from uff_tools.api import authorize_image, verify_release
@@ -91,10 +92,12 @@ class DeploymentService:
                     raise Rejected("FINISHED")
                 tid = saved["transaction"]
                 DeviceTransactionEngine.require_original(state, tid, fields["manifest_digest"], saved["before"])
+                register_project(station, self.ws)
                 job = resume
             else:
                 tid, before = DeviceTransactionEngine.admit(state, fields["manifest_digest"])
                 plan.update(transaction=tid, before=before)
+                register_project(station, self.ws)
                 job = self.ws.create_job(resource, plan)
             last_progress = 0.0
 
@@ -132,6 +135,7 @@ class DeploymentService:
             except Exception as exc:
                 self.ws.record(job, "blocked", {"detail": str(exc)}, "blocked")
                 raise
+            finish_project(station, self.ws)
             return self.ws.job(job)
 
     def fleet(self, digest, binding, notify=lambda kind, data: None):

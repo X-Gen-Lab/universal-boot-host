@@ -48,6 +48,14 @@ class DeviceExecutor:
         self.native = Path(native).resolve(strict=True) if native else None
         self.revision = revision
 
+    channels = staticmethod(_resources)
+
+    def authorize(self, plan, operation):
+        """Site providers check qualification; Native and PTY are software fixtures."""
+
+    def mutation_guard(self, plan, endpoint, journal):
+        return lambda command: journal.check_lease()
+
     def _station(self):
         raise NotImplementedError
 
@@ -70,7 +78,9 @@ class DeviceExecutor:
             device = self._device_ref(station, target, observed)
             devices.append(device)
             jobs.append(JobSpec(target, device.device_id, artifact, fields["manifest_digest"]))
-        return self._compile_independent(station, config, topology, devices, jobs, direct)
+        plan = self._compile_independent(station, config, topology, devices, jobs, direct)
+        self.authorize(plan, "plan")
+        return plan
 
     def _compile_independent(self, station, config, topology, devices, jobs, direct):
         resources, tasks = [], []
@@ -78,7 +88,7 @@ class DeviceExecutor:
             target = device.role
             if (job.id, job.device_id) != (target, device.device_id):
                 raise TaskBlocked("device job binding changed")
-            channels = _resources(station.endpoints[target])
+            channels = self.channels(station.endpoints[target])
             claims = tuple(ResourceClaim(resource.id, resource.mode) for resource in channels)
             resources.extend(channels)
             prior = None
@@ -89,7 +99,7 @@ class DeviceExecutor:
                 prior = task_id
         return DeploymentPlan(
             self.project_id, station.instance, self.revision, config, topology, self.planner_version,
-            "independent", tuple(devices), tuple(resources), tuple(jobs), tuple(tasks),
+            "independent", tuple(devices), tuple(dict.fromkeys(resources)), tuple(jobs), tuple(tasks),
             permissions=(DIRECT,) if direct else (),
         )
 
@@ -134,13 +144,14 @@ class DeviceExecutor:
     def _run_device(self, scheduler, station, plan, task, attempt, pause, path, fields, *, guard=None):
         job = self._device_job(scheduler, task, attempt)
         device = next(device for device in plan.devices if device.device_id == job.device_id)
-        channels = _resources(station.endpoints[device.role])
+        channels = self.channels(station.endpoints[device.role])
         journal = _DeviceJournal(scheduler, attempt, job, channels, guard=guard)
         try:
             journal.check_lease()
             with station.session(device.role) as client:
                 client.pause_requested = pause
                 client.on_event = journal.progress
+                client.before_mutation = self.mutation_guard(plan, station.endpoints[device.role], journal)
                 observed = self.observe(client, station.endpoints[device.role])
                 preflight(observed, fields, path.stat().st_size)
                 strategy = observed["capabilities"]["strategy"]
@@ -292,6 +303,15 @@ class _DeviceJournal:
     def _event(self, db, kind, payload):
         attempt = self.attempt
         self.store._append(db, attempt.run_id, kind, payload, attempt.task_id, attempt.id, self.job.id)
+
+    def site_evidence(self, command, evidence):
+        from dataclasses import asdict
+        from ..protocol import WRITE
+        if command != WRITE or not getattr(self, "recorded_transfer_evidence", False):
+            self._write(lambda db, _: self._event(db, "station_feedback",
+                        {"command": command, **asdict(evidence)}))
+            if command == WRITE:
+                self.recorded_transfer_evidence = True
 
     def check_lease(self):
         self._write(lambda db, _: self._check_authorized(db))

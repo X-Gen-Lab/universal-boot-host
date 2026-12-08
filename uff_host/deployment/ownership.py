@@ -1,6 +1,5 @@
 """Shared station authority for managed independent and protected deployments."""
 from contextlib import contextmanager
-import json
 from os.path import lexists
 from types import SimpleNamespace
 from uuid import uuid4
@@ -9,6 +8,7 @@ from filelock import FileLock
 from uff_release import Deployment, atomic_write, decode_json, limited_read
 from ..api import managed_fleet_marker, resource_lock
 from ..fleet import load_state, validate_state
+from .legacy_owner import has_pending
 from .models import encode
 from .scheduler import TaskBlocked
 
@@ -19,11 +19,7 @@ def managed_scope(station, store, workspace, *, independent):
         raise TaskBlocked("Native station does not match the coordinator domain")
     marker = managed_fleet_marker(station.journal)
     with resource_lock("fleet/" + station.instance), FileLock(str(station.journal) + ".lock", timeout=0):
-        pending = [row for row in workspace.jobs()
-                   if row["state"] not in {"success", "aborted", "failed", "rolled_back", "recovery"}
-                   and (json.loads(row["plan"]).get("instance") == station.instance
-                        or row["resource"] == "fleet-job/" + station.instance)]
-        if pending:
+        if has_pending(station, workspace):
             raise TaskBlocked("legacy job requires original transaction reconciliation")
         exists = lexists(marker)
         with store._connection(write=True) as db:

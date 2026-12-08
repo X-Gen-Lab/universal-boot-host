@@ -1,6 +1,7 @@
 """File-backed interlock evidence for Native fixtures."""
 
 from pathlib import Path
+from typing import Protocol
 
 from uff_release import atomic_write, decode_json, limited_read
 
@@ -8,9 +9,23 @@ from .models import encode
 from .scheduler import TaskBlocked
 
 
+class SafetyInterlock(Protocol):
+    """A provisioned station controller must keep a hold independently of Host.
+    Read fresh feedback on observe and conditionally mutate the specified owner.
+    An ambiguous release is reconciled from observed controller state.
+    """
+
+    binding: str
+
+    def observe(self): ...
+    def hold(self, current, expected): ...
+    def release(self, current, expected): ...
+
+
 class NativeInterlock:
     def __init__(self, path):
         self.path = Path(path).resolve()
+        self.binding = str(self.path)
 
     def observe(self):
         try:

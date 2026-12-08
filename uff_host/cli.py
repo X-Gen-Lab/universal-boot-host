@@ -36,7 +36,7 @@ def main(argv=None):
         station = Station(argv.station, argv.native)
         jobs = DeploymentService(ws, station)
         rc = 0
-        if argv.op in {"fleet-plan", "fleet-run", "fleet-resume"}:
+        if argv.op.startswith(("fleet-", "device-")):
             result, rc = commands.execute(argv, ws, station)
         elif argv.op == "import":
             result = {

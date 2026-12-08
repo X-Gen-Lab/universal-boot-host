@@ -93,6 +93,57 @@ class ProtectedFleetTests(unittest.TestCase):
         self.until(scheduler, run, lambda _: self.store.run(run).state in {
             RunState.COMPLETED, RunState.FAILED, RunState.FAILED_HELD, RunState.BLOCKED})
 
+    def test_site_pty_fleet_preserves_uid_power_hold_and_final_group_readback(self):
+        import tty
+        from types import SimpleNamespace
+        from uff_host.deployment.fleet import ProtectedFleetExecutor
+        from uff_host.deployment.site import SiteDeviceExecutor, SiteObservation
+
+        station = json.loads(self.config.read_text())
+        for i, name in enumerate(("drive", "power"), 1):
+            master, slave = os.openpty()
+            self.addCleanup(os.close, slave)
+            self.addCleanup(os.close, master)
+            tty.setraw(slave)
+            peer = subprocess.Popen([NATIVE, "--flash", str(self.root / (name + ".nor")),
+                "--public-key", str(self.root / "dev.sec1"), "--component", str(i), "--fixture-uid", name,
+                "--self-test", "pass", "--maintenance"], stdin=master, stdout=master)
+            self.addCleanup(peer.wait, 5)
+            self.addCleanup(peer.terminate)
+            station["endpoints"][name] = dict(kind="serial", address=os.ttyname(slave), options=dict(
+                expected_uid=name.encode().hex(), power_domain="main", safety_domain="motion", power_effect="stable"))
+        self.config.write_text(json.dumps(station))
+        class Controller:
+            binding = "synthetic-controller"
+            mark = None
+            def observe(self):
+                return self.mark
+            def hold(self, desired, prior):
+                if prior != self.mark:
+                    raise AssertionError("unexpected interlock state")
+                self.mark = desired
+            release = hold
+
+        controller = Controller()
+        def feedback(station_id, uid, power, safety):
+            return SiteObservation(station_id, uid, power, safety, True, controller.mark["phase"] == "held",
+                                   9, 11, "a" * 64)
+        provider = SimpleNamespace(qualification_digest="b" * 64, admit=lambda *args: "b" * 64,
+                                   station_database=self.store.path, observe=feedback)
+        engine = SiteDeviceExecutor("project", self.workspace, self.config, revision=1, provider=provider, clock=lambda: 10)
+        fleet = ProtectedFleetExecutor(engine, controller)
+        plan = fleet.plan(self.release)
+        self.assertEqual([r.id for r in plan.resources].count("power/main"), 1)
+        self.assertTrue(all(j.device_id.startswith("uid/") for j in plan.jobs))
+        with fleet.scheduler(self.store).open() as scheduler:
+            run = self.submit(scheduler, plan)
+            self.settled(scheduler, run)
+        self.assertEqual(self.store.run(run).state, RunState.COMPLETED)
+        self.assertEqual(controller.mark["phase"], "released")
+        events = self.store.events(run)
+        self.assertEqual({e.job_id for e in events if e.kind == "device_verified"}, {"power", "drive"})
+        self.assertTrue(any(e.kind == "station_feedback" for e in events))
+
     def test_cohort_admission_parallel_prepare_signed_order_and_release_evidence(self):
         plan = self.executor.plan(self.release)
         self.assertEqual(plan.release_order, ("power", "drive"))

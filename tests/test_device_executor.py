@@ -129,6 +129,11 @@ class StagedExecutorTests(unittest.TestCase):
         with self.assertRaisesRegex(TaskBlocked, "legacy job"):
             with executor.scheduler(self.store).open():
                 self.fail("managed takeover lost a legacy transaction")
+        other = NativeDeviceExecutor("different-project", RuntimeStore(self.path / "different"),
+                                     self.config, NATIVE, revision=1)
+        with self.assertRaisesRegex(TaskBlocked, "legacy job"):
+            with other.scheduler(self.store).open():
+                self.fail("a second project lost the original transaction")
         resumed = service.run("board1", images["board1"], binding=True, resume=original["id"])
         self.assertEqual(resumed["id"], original["id"])
         self.assertEqual(resumed["state"], "success")
