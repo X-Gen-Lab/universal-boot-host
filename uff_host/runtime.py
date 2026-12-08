@@ -15,6 +15,8 @@ import uuid
 from uff_host.api import Rejected, resource_lock
 from uff_tools.api import inspect_image
 
+from .persistence.journal import JournalQuery, read_entries
+
 
 def stamp():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -86,6 +88,11 @@ class RuntimeStore:
 
     def events(self, job):
         return self.rows("select * from events where job=? order by seq", (job,))
+
+    def journal(self, query=JournalQuery()):
+        """Read a bounded page without opening device sessions or creating events."""
+        with self.connection() as db:
+            return read_entries(db, query)
 
     def job(self, job):
         rows = self.rows("select * from jobs where id=?", (job,))
