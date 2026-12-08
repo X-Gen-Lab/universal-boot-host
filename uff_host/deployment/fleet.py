@@ -7,8 +7,9 @@ from tempfile import TemporaryDirectory
 
 from uff_release import Deployment, verify
 
-from ..api import check_result, preflight, query
-from .executor import NativeDeviceExecutor, STAGES, _digest, _resources
+from ..api import check_result, preflight
+from .executor import NativeDeviceExecutor, STAGES, _digest
+from .interlock import NativeInterlock
 from .models import DeploymentPlan, Evidence, Mode, Resource, ResourceClaim, RunState, Task, TaskDependency, JobSpec
 from .scheduler import RetryLater, Scheduler, TaskBlocked, TaskPaused, TaskResult
 
@@ -20,14 +21,18 @@ def _mark(row, phase):
     return {"phase": phase, "run": row["run"], "manifest": row["manifest"]}
 
 
-class NativeFleetExecutor(NativeDeviceExecutor):
-    def __init__(self, project_id, workspace, station_path, native, *, revision, interlock):
-        super().__init__(project_id, workspace, station_path, native, revision=revision)
-        self.interlock = interlock
+class ProtectedFleetExecutor:
+    """Apply signed cohort barriers over one device engine and independent interlock."""
+
+    def __init__(self, devices, interlock):
+        if not isinstance(devices, NativeDeviceExecutor) and isinstance(interlock, NativeInterlock):
+            raise TaskBlocked("file-backed hold is restricted to Native")
+        self.devices, self.interlock = devices, interlock
+        self.workspace, self.project_id, self.revision = devices.workspace, devices.project_id, devices.revision
 
     def _station(self):
-        station, config, topology = super()._station()
-        return station, _digest({"configuration": config, "interlock": str(self.interlock.path)}), topology
+        station, config, topology = self.devices._station()
+        return station, _digest({"configuration": config, "interlock": self.interlock.binding}), topology
 
     def _bundle(self, release, station):
         with self.workspace.snapshot(release, "ufr") as path:
@@ -45,16 +50,18 @@ class NativeFleetExecutor(NativeDeviceExecutor):
         devices = []
         for target in bundle.order:
             with station.session(target) as client:
-                observed = query(client)
+                observed = self.devices.observe(client, station.endpoints[target])
                 self._admissible(observed)
                 preflight(observed, bundle.fields[target], len(bundle.images[target]))
-            devices.append(self._device_ref(station, target, observed))
-        return self._compile(station, config, topology, release, bundle, tuple(devices), replace_held)
+            devices.append(self.devices._device_ref(station, target, observed))
+        plan = self._compile(station, config, topology, release, bundle, tuple(devices), replace_held)
+        self.devices.authorize(plan, "protected_fleet")
+        return plan
 
     def _compile(self, station, config, topology, release, bundle, devices, replace_held):
         order = tuple(bundle.order)
-        expected_devices = {(d.device_id, d.role) for d in devices}
-        if expected_devices != {(name, name) for name in order}:
+        device_ids = {d.role: d.device_id for d in devices}
+        if set(device_ids) != set(order) or len(device_ids) != len(devices):
             raise TaskBlocked("signed targets differ from the bound fleet")
         jobs, tasks, resources = [], [], [FLEET_RESOURCE]
         cohort = (ResourceClaim(FLEET_RESOURCE.id, Mode.EXCLUSIVE),)
@@ -63,10 +70,10 @@ class NativeFleetExecutor(NativeDeviceExecutor):
         all_ready = tuple(TaskDependency(f"{name}/prepare", Evidence.READY) for name in order)
         previous = None
         for target in order:
-            channels = _resources(station.endpoints[target])
+            channels = self.devices.channels(station.endpoints[target])
             claims = tuple(ResourceClaim(item.id, item.mode) for item in channels)
             resources.extend(channels)
-            jobs.append(JobSpec(target, target, sha256(bundle.images[target]).hexdigest(),
+            jobs.append(JobSpec(target, device_ids[target], sha256(bundle.images[target]).hexdigest(),
                                 bundle.fields[target]["manifest_digest"]))
             activate_after = all_ready if previous is None else (
                 TaskDependency(f"{previous}/confirm", Evidence.CONFIRMED),)
@@ -80,14 +87,14 @@ class NativeFleetExecutor(NativeDeviceExecutor):
             TaskDependency(f"{name}/confirm", Evidence.CONFIRMED) for name in order), claims=cohort))
         return DeploymentPlan(
             self.project_id, station.instance, self.revision, config, topology, "protected-fleet-1",
-            "protected_fleet", devices, tuple(resources), tuple(jobs), tuple(tasks),
+            "protected_fleet", devices, tuple(dict.fromkeys(resources)), tuple(jobs), tuple(tasks),
             permissions=(SUPERSEDE,) if replace_held else (), release_digest=release,
             release_sequence=bundle.manifest["sequence"], release_order=order,
         )
 
     def scheduler(self, store, **options):
         scheduler = Scheduler(store, lambda task, attempt, pause: self._execute_fleet(
-            scheduler, task, attempt, pause), write_scope=lambda: self._coordinator_scope(store, independent=False),
+            scheduler, task, attempt, pause), write_scope=lambda: self.devices._coordinator_scope(store, independent=False),
             failure_held=lambda run_id: self.release_state(store, run_id) in {"HOLD_PENDING", "HELD", "UNLOCKING"},
             **options)
         return scheduler
@@ -114,7 +121,8 @@ class NativeFleetExecutor(NativeDeviceExecutor):
                                  SUPERSEDE in plan.permissions)
         if expected.digest != plan.digest:
             raise TaskBlocked("release, configuration or signed execution graph changed")
-        journal = _FleetJournal(scheduler, attempt, plan, bundle, self.interlock)
+        self.devices.authorize(plan, task.operation)
+        journal = _FleetJournal(scheduler, attempt, plan, bundle, self.interlock, self.devices.channels)
         if pause():
             raise TaskPaused()
         if task.operation == "hold":
@@ -124,7 +132,7 @@ class NativeFleetExecutor(NativeDeviceExecutor):
         with TemporaryDirectory(dir=self.workspace.meta) as directory:
             path = Path(directory) / "member.ufi"
             path.write_bytes(bundle.images[task.job_id])
-            return self._run_device(scheduler, station, plan, task, attempt, pause, path,
+            return self.devices._run_device(scheduler, station, plan, task, attempt, pause, path,
                                     bundle.fields[task.job_id], guard=journal.require_held)
 
     def _hold(self, station, bundle, journal):
@@ -137,10 +145,10 @@ class NativeFleetExecutor(NativeDeviceExecutor):
                 raise TaskBlocked("held release requires an authorized, compatible superset")
             for target in old_plan.release_order:
                 with station.session(target) as client:
-                    live = query(client)
+                    live = self.devices.observe(client, station.endpoints[target])
                     self._admissible(live)
                     preflight(live, bundle.fields[target], len(bundle.images[target]))
-                    device = self._device_ref(station, target, live)
+                    device = self.devices._device_ref(station, target, live)
                     if device not in old_plan.devices or live["status"]["phase"] not in {"IDLE", "RECOVERY"}:
                         raise TaskBlocked("held release member requires reconciliation before supersession")
                     observations[target] = live["status"]
@@ -160,25 +168,36 @@ class NativeFleetExecutor(NativeDeviceExecutor):
         records = {}
         for target in bundle.order:
             member = journal.store.device_job(journal.plan_run, target)
-            device = next(d for d in journal.plan.devices if d.device_id == target)
+            device = next(d for d in journal.plan.devices if d.role == target)
             with station.session(target) as client:
-                observed = query(client)
-                if self._device_ref(station, target, observed) != device:
+                observed = self.devices.observe(client, station.endpoints[target])
+                if self.devices._device_ref(station, target, observed) != device:
                     raise TaskBlocked("final cohort identity changed")
                 if member.transaction is None or check_result(client, member.transaction, bundle.fields[target]) != "success":
                     raise TaskBlocked("final cohort readback failed")
                 records[target] = {"transaction": member.transaction, "manifest": member.manifest_digest,
                                    "image": bundle.fields[target]}
+        self.devices.authorize(journal.plan, "release")
         row = journal.begin_release(records)
         desired, held = _mark(row, "released"), _mark(row, "held")
         if self.interlock.observe() != desired:
+            self.devices.verify_release(journal.plan, station)
             self.interlock.release(desired, held)
         journal.record_release(station)
         return TaskResult()
 
 
+class NativeFleetExecutor(ProtectedFleetExecutor):
+    """Compatible constructor for previously qualified file-backed stations."""
+
+    def __init__(self, project_id, workspace, station_path, native, *, revision, interlock):
+        super().__init__(NativeDeviceExecutor(project_id, workspace, station_path, native,
+                                              revision=revision), interlock)
+
+
 class _FleetJournal:
-    def __init__(self, scheduler, attempt, plan, bundle, interlock):
+    def __init__(self, scheduler, attempt, plan, bundle, interlock, channels):
+        self.channels = channels
         self.scheduler, self.store = scheduler, scheduler.store
         self.attempt, self.plan, self.interlock = attempt, plan, interlock
         self.plan_run = attempt.run_id
@@ -313,7 +332,7 @@ class _FleetJournal:
                 continue
             if expected is None or tuple(expected) != (owner, job["transaction_id"]):
                 raise TaskBlocked("fleet device ownership changed")
-            _, power = _resources(station.endpoints[job["device"]])
+            _, power = self.channels(station.endpoints[job["id"]])
             if not db.execute("DELETE FROM hazards WHERE resource=? AND owner=?", (power.id, owner)).rowcount:
                 raise TaskBlocked("fleet power reservation changed")
             db.execute("DELETE FROM device_owners WHERE device=?", (device,))

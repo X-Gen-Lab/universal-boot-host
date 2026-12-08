@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: X-Gen-Lab/universal-boot-tools
-          ref: dc6cd2ce0ef885f124382d1cd4cc1ebe2dc5086a
+          ref: 9b8e04ffbe2e73445fb49ab37900dc0b70279b9b
           path: dependencies/image
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:

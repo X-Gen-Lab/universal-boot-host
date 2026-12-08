@@ -129,9 +129,29 @@ class StagedExecutorTests(unittest.TestCase):
         with self.assertRaisesRegex(TaskBlocked, "legacy job"):
             with executor.scheduler(self.store).open():
                 self.fail("managed takeover lost a legacy transaction")
+        other = NativeDeviceExecutor("different-project", RuntimeStore(self.path / "different"),
+                                     self.config, NATIVE, revision=1)
+        with self.assertRaisesRegex(TaskBlocked, "legacy job"):
+            with other.scheduler(self.store).open():
+                self.fail("a second project lost the original transaction")
         resumed = service.run("board1", images["board1"], binding=True, resume=original["id"])
         self.assertEqual(resumed["id"], original["id"])
         self.assertEqual(resumed["state"], "success")
+
+    def test_second_project_cannot_replace_an_intent_before_begin(self):
+        from uff_host.jobs import DeploymentService
+        executor, images = self.fixture()
+        station = Station(self.config, NATIVE)
+        first = DeploymentService(self.workspace, station)
+        with patch.object(Client, "begin", side_effect=EOFError("before begin")):
+            pending = first.run("board1", images["board1"], binding=True)
+        other = RuntimeStore(self.path / "another-project")
+        digest = other.import_file(self.path / "board1.ufi")
+        with self.assertRaisesRegex(Rejected, "PENDING_JOB"):
+            DeploymentService(other, station).run("board1", digest, binding=True)
+        self.assertFalse(other.jobs())
+        self.assertEqual(first.run("board1", images["board1"], binding=True,
+                                   resume=pending["id"])["state"], "success")
 
     def test_managed_independent_fences_other_db_and_legacy_writer(self):
         executor, images = self.fixture()
@@ -143,6 +163,41 @@ class StagedExecutorTests(unittest.TestCase):
         with self.assertRaisesRegex(Rejected, "FLEET_MANAGED"):
             with Station(self.config, NATIVE).write_session("board1"):
                 self.fail("legacy writer entered a managed station")
+
+    def test_legacy_physical_resume_requires_original_observed_uid(self):
+        from uff_host.jobs import DeploymentService
+        _, images = self.fixture()
+        station = Station(self.config, NATIVE)
+        service = DeploymentService(self.workspace, station)
+        saved = station.endpoints["board1"]
+        station.endpoints["board1"] = Endpoint("serial", "test-route", {})
+        with saved.connect(NATIVE) as active, patch.object(Endpoint, "connect", lambda *a: nullcontext(
+                Client(active.transport))), patch.object(Client, "device_uid", return_value=None):
+            with patch.object(Client, "begin", side_effect=EOFError("before begin")):
+                job = service.run("board1", images["board1"], binding=True)
+            with self.assertRaisesRegex(Rejected, "LEGACY_UID_REQUIRED"):
+                service.run("board1", images["board1"], binding=True, resume=job["id"])
+            self.assertEqual(active.status()["transaction"], 0)
+
+    def test_pty_open_uses_prevalidated_node_after_route_change(self):
+        from uff_host.deployment.executor import SerialDeviceExecutor
+        self.fixture()
+        pairs = [os.openpty(), os.openpty()]
+        for master, slave in pairs:
+            self.addCleanup(os.close, master)
+            self.addCleanup(os.close, slave)
+        alias = self.path / "route"
+        alias.symlink_to(os.ttyname(pairs[0][1]))
+        config = json.loads(self.config.read_text())
+        config["endpoints"]["board1"] = dict(kind="serial", address=str(alias),
+                                             options=dict(qualification="pty", expected_uid="ab"))
+        self.config.write_text(json.dumps(config))
+        executor = SerialDeviceExecutor("project", self.workspace, self.config, revision=1)
+        station, _, _ = executor._station()
+        alias.unlink()
+        alias.symlink_to(os.ttyname(pairs[1][1]))
+        with station.endpoints["board1"].connect() as client:
+            self.assertEqual(os.ttyname(client.transport.stream.fileno()), os.ttyname(pairs[0][1]))
 
     def test_managed_serial_pty_rechecks_uid_before_each_stage(self):
         import tty
