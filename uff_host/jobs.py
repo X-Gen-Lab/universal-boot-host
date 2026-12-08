@@ -23,8 +23,9 @@ class DeploymentService:
         with self.ws.snapshot(digest) as path, station.session(target) as client:
             fields = authorize_image(path, station.policy, target)
             snapshot = query(client)
-            if station.endpoints[target].kind != "native":
-                snapshot["device_uid"] = client.device_uid()
+            endpoint = station.endpoints[target]
+            if endpoint.kind != "native" or "expected_uid" in endpoint.options:
+                snapshot["device_uid"] = endpoint.read_uid(client)
             preflight(snapshot, fields, path.stat().st_size)
             return dict(
                 **snapshot,
@@ -71,8 +72,9 @@ class DeploymentService:
                 strategy=caps["strategy"],
                 manifest_digest=fields["manifest_digest"],
             )
-            if station.endpoints[target].kind != "native":
-                plan["device_uid"] = client.device_uid()
+            endpoint = station.endpoints[target]
+            if endpoint.kind != "native" or "expected_uid" in endpoint.options:
+                plan["device_uid"] = endpoint.read_uid(client)
                 if expected is not None and expected.get("device_uid") != plan["device_uid"]:
                     raise Rejected("BINDING")
             if expected:
@@ -152,6 +154,7 @@ class DeploymentService:
         if not binding:
             raise Rejected("BINDING")
         station = self.require_station()
+        station.require_legacy_authority()
         resource = "fleet-job/" + station.instance
         with self.ws.snapshot(digest, "ufr") as path, resource_lock(resource):
             info = verify_release(path, station.policy)
