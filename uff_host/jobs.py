@@ -3,6 +3,7 @@
 import json
 import time
 from .api import Rejected, TransferPaused, check_result, fleet_pass, preflight, query, resource_lock
+from .deployment.transaction import DeviceTransactionEngine
 from .runtime import RuntimeStore
 from uff_tools.api import authorize_image, verify_release
 
@@ -89,29 +90,11 @@ class DeploymentService:
                 if row["state"] in {"success", "aborted", "rolled_back", "failed", "recovery"}:
                     raise Rejected("FINISHED")
                 tid = saved["transaction"]
-                # An older checkpoint is admissible only for the exact pre-BEGIN snapshot.
-                if state["transaction"] == tid:
-                    if state["manifest_digest"] != fields["manifest_digest"]:
-                        raise Rejected("CONFLICT")
-                elif (
-                    state["phase"] not in {"IDLE", "RECOVERY"}
-                    or saved["before"] != self._checkpoint(state)
-                    or tid != state["transaction"] + 1
-                ):
-                    raise Rejected("CONFLICT")
+                DeviceTransactionEngine.require_original(state, tid, fields["manifest_digest"], saved["before"])
                 job = resume
             else:
-                if state["phase"] not in {"IDLE", "RECOVERY"}:
-                    raise Rejected("PENDING_JOB")
-                existing = (
-                    state["phase"] == "IDLE"
-                    and state["last_result"] == "CONFIRMED"
-                    and state["confirmed_manifest_digest"] == fields["manifest_digest"]
-                )
-                tid = state["transaction"] if existing else state["transaction"] + 1
-                if tid >= 1 << 64:
-                    raise Rejected("CONFLICT")
-                plan.update(transaction=tid, before=self._checkpoint(state))
+                tid, before = DeviceTransactionEngine.admit(state, fields["manifest_digest"])
+                plan.update(transaction=tid, before=before)
                 job = self.ws.create_job(resource, plan)
             last_progress = 0.0
 
@@ -150,13 +133,6 @@ class DeploymentService:
                 self.ws.record(job, "blocked", {"detail": str(exc)}, "blocked")
                 raise
             return self.ws.job(job)
-
-    @staticmethod
-    def _checkpoint(state):
-        return {
-            k: state[k]
-            for k in ("transaction", "phase", "manifest_digest", "confirmed_manifest_digest", "last_result")
-        }
 
     def fleet(self, digest, binding, notify=lambda kind, data: None):
         if not binding:
