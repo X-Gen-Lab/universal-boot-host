@@ -11,6 +11,7 @@ from .protocol import (
     BODY_MAX,
     CAPS,
     DeviceError,
+    DEVICE_UID,
     END,
     IMAGE,
     INFO,
@@ -89,6 +90,18 @@ class DeviceSession:
             hardware_revision=hardware,
             boot_version=raw[16:].decode("ascii"),
         )
+
+    def device_uid(self):
+        """Opaque board-provided identity, or None on older/unsupported boards."""
+        try:
+            raw = self.request(DEVICE_UID)
+        except DeviceError as exc:
+            if exc.status == -14:
+                return None
+            raise
+        if not 1 <= len(raw) <= 32:
+            raise ProtocolError("invalid device UID length")
+        return raw.hex()
 
     def capabilities(self):
         strategy, flags, maximum, attempts, size = struct.unpack("<BBHIQ", self.request(CAPS))

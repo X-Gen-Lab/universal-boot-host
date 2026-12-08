@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: X-Gen-Lab/universal-boot-tools
-          ref: 725b8b160444912ac27a2ff9d6c75f51fb8444c9
+          ref: dc6cd2ce0ef885f124382d1cd4cc1ebe2dc5086a
           path: dependencies/image
           persist-credentials: false
       - run: python -m pip install './dependencies/image[crypto]' '.[ble]'
