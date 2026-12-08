@@ -1,21 +1,15 @@
 """Compile and execute signed Protected Fleet plans on the Native coordinator."""
 
-from contextlib import contextmanager
 from hashlib import sha256
 import json
-from os.path import lexists
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
-from uuid import uuid4
 
-from filelock import FileLock
-from uff_release import Deployment, atomic_write, decode_json, limited_read, verify
+from uff_release import Deployment, verify
 
-from ..api import check_result, managed_fleet_marker, preflight, query, resource_lock
-from ..fleet import load_state, validate_state
+from ..api import check_result, preflight, query
 from .executor import NativeDeviceExecutor, STAGES, _digest, _resources
-from .models import DeploymentPlan, Evidence, Mode, Resource, ResourceClaim, RunState, Task, TaskDependency, JobSpec, encode
+from .models import DeploymentPlan, Evidence, Mode, Resource, ResourceClaim, RunState, Task, TaskDependency, JobSpec
 from .scheduler import RetryLater, Scheduler, TaskBlocked, TaskPaused, TaskResult
 
 SUPERSEDE = "supersede-held-release"
@@ -91,44 +85,9 @@ class NativeFleetExecutor(NativeDeviceExecutor):
             release_sequence=bundle.manifest["sequence"], release_order=order,
         )
 
-    @contextmanager
-    def _managed_scope(self, store):
-        station, _, _ = self._station()
-        if station.instance != store.station_id:
-            raise TaskBlocked("Native station does not match the coordinator domain")
-        marker = managed_fleet_marker(station.journal)
-        with resource_lock("fleet/" + station.instance), FileLock(str(station.journal) + ".lock", timeout=0):
-            exists = lexists(marker)
-            with store._connection(write=True) as db:
-                authority = db.execute("SELECT * FROM fleet_authority").fetchone()
-                if exists:
-                    expected = {"database": str(store.path), "token": authority["token"]} if authority else None
-                    if expected is None or decode_json(limited_read(marker, 4096)) != expected:
-                        raise TaskBlocked("managed station belongs to another or missing Station Store")
-                else:
-                    if authority and authority["bound"]:
-                        raise TaskBlocked("managed station authority marker is missing")
-                    legacy = load_state(station.journal)
-                    baseline = 0
-                    if legacy is not None:
-                        policy = Deployment.load(station.policy)
-                        validate_state(legacy, SimpleNamespace(manifest={"fleet": policy.fleet}))
-                        if legacy["phase"] != "COMPLETE":
-                            raise TaskBlocked("legacy Fleet journal requires reconciliation before takeover")
-                        baseline = legacy["sequence"]
-                    token = authority["token"] if authority else uuid4().hex
-                    db.execute("""INSERT INTO fleet_authority VALUES (?,?,0)
-                                  ON CONFLICT(token) DO UPDATE SET baseline=excluded.baseline""",
-                               (token, baseline.to_bytes(8, "big")))
-            if not exists:
-                atomic_write(marker, encode({"database": str(store.path), "token": token}))
-            with store._connection(write=True) as db:
-                db.execute("UPDATE fleet_authority SET bound=1")
-            yield
-
     def scheduler(self, store, **options):
         scheduler = Scheduler(store, lambda task, attempt, pause: self._execute_fleet(
-            scheduler, task, attempt, pause), write_scope=lambda: self._managed_scope(store),
+            scheduler, task, attempt, pause), write_scope=lambda: self._coordinator_scope(store, independent=False),
             failure_held=lambda run_id: self.release_state(store, run_id) in {"HOLD_PENDING", "HELD", "UNLOCKING"},
             **options)
         return scheduler

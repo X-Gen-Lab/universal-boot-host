@@ -1,6 +1,5 @@
 """Stage file-backed device deployments through the Host's existing UFF client."""
 
-from contextlib import contextmanager
 from hashlib import file_digest, sha256
 import json
 from pathlib import Path
@@ -9,13 +8,12 @@ from time import monotonic
 from uff_release import Deployment
 from uff_tools.api import authorize_image
 
-from ..api import Rejected, Station, check_result, preflight, query
+from ..api import Rejected, Station, preflight, query
 from ..update import TransferPaused
 from .models import (
     DeploymentPlan, DeviceRef, Evidence, JobSpec, Mode, Resource, ResourceClaim,
     RunState, Task, TaskDependency, encode,
 )
-from .recovery import RecoveryAction, ResetObservation, reconcile, require_transaction
 from .transaction import DeviceTransactionEngine
 from .scheduler import RetryLater, Scheduler, TaskBlocked, TaskPaused, TaskResult
 
@@ -33,19 +31,157 @@ def _digest(value):
 
 
 def _resources(endpoint):
-    address = sha256(endpoint.resource().encode("utf-8")).hexdigest()
-    return Resource("native/" + address, Mode.EXCLUSIVE), Resource("power/" + address, Mode.SHARED)
+    route = endpoint.address if endpoint.kind == "serial" else endpoint.resource()
+    address = sha256(route.encode("utf-8")).hexdigest()
+    return Resource(endpoint.kind + "/" + address, Mode.EXCLUSIVE), Resource("power/" + address, Mode.SHARED)
 
 
-class NativeDeviceExecutor:
-    """A qualified execution path for file-backed devices and operator-owned inputs."""
+class DeviceExecutor:
+    """Staged plan compiler and transaction executor with a station binding."""
 
-    def __init__(self, project_id, workspace, station_path, native, *, revision):
+    planner_version = "native-stages-1"
+
+    def __init__(self, project_id, workspace, station_path, native=None, *, revision):
         self.project_id = project_id
         self.workspace = workspace
         self.station_path = Path(station_path).resolve(strict=True)
-        self.native = Path(native).resolve(strict=True)
+        self.native = Path(native).resolve(strict=True) if native else None
         self.revision = revision
+
+    def _station(self):
+        raise NotImplementedError
+
+    def observe(self, client, endpoint):
+        return query(client)
+
+    def plan(self, images, *, direct=False):
+        """Read live identities and compile an independent multi-target Native plan."""
+        station, config, topology = self._station()
+        devices, jobs = [], []
+        for target, artifact in sorted(images.items()):
+            endpoint = station.endpoints[target]
+            with self.workspace.snapshot(artifact) as path, station.session(target) as client:
+                fields = authorize_image(path, station.policy, target)
+                observed = self.observe(client, endpoint)
+                preflight(observed, fields, path.stat().st_size)
+            strategy = observed["capabilities"]["strategy"]
+            if strategy == "DIRECT" and not direct:
+                raise TaskBlocked("Direct strategy requires explicit maintenance approval")
+            device = self._device_ref(station, target, observed)
+            devices.append(device)
+            jobs.append(JobSpec(target, device.device_id, artifact, fields["manifest_digest"]))
+        return self._compile_independent(station, config, topology, devices, jobs, direct)
+
+    def _compile_independent(self, station, config, topology, devices, jobs, direct):
+        resources, tasks = [], []
+        for device, job in zip(devices, jobs, strict=True):
+            target = device.role
+            if (job.id, job.device_id) != (target, device.device_id):
+                raise TaskBlocked("device job binding changed")
+            channels = _resources(station.endpoints[target])
+            claims = tuple(ResourceClaim(resource.id, resource.mode) for resource in channels)
+            resources.extend(channels)
+            prior = None
+            for stage in STAGES:
+                task_id = f"{target}/{stage}"
+                deps = (TaskDependency(prior, Evidence.READY if stage == "activate" else Evidence.SUCCESS),) if prior else ()
+                tasks.append(Task(task_id, stage, target, deps, claims))
+                prior = task_id
+        return DeploymentPlan(
+            self.project_id, station.instance, self.revision, config, topology, self.planner_version,
+            "independent", tuple(devices), tuple(resources), tuple(jobs), tuple(tasks),
+            permissions=(DIRECT,) if direct else (),
+        )
+
+    @staticmethod
+    def _device_ref(station, target, snapshot):
+        identity = snapshot["identity"]
+        strategy = snapshot["capabilities"]["strategy"]
+        return DeviceRef(station.instance, "native", target, target, identity["hardware_revision"],
+                         _digest({"device": identity, "strategy": strategy}))
+
+    def _coordinator_scope(self, store, *, independent=True):
+        from .ownership import managed_scope
+        station, _, _ = self._station()
+        return managed_scope(station, store, self.workspace, independent=independent)
+
+    def scheduler(self, store, **options):
+        """Construct a coordinator out of the legacy write scope and staged workers."""
+        scheduler = Scheduler(store, lambda task, attempt, pause: self._execute(
+            scheduler, task, attempt, pause),
+            write_scope=lambda: self._coordinator_scope(store), **options)
+        return scheduler
+
+    def _execute(self, scheduler, task, attempt, pause):
+        plan = scheduler.store.plan(attempt.run_id)
+        station, config, topology = self._station()
+        expected = self._compile_independent(station, config, topology, plan.devices, plan.jobs,
+                                             DIRECT in plan.permissions)
+        if expected.digest != plan.digest:
+            raise TaskBlocked("staged deployment binding changed")
+        job = self._device_job(scheduler, task, attempt)
+        device = next(device for device in plan.devices if device.device_id == job.device_id)
+        with self.workspace.snapshot(job.artifact_digest) as path:
+            fields = authorize_image(path, station.policy, device.role)
+            return self._run_device(scheduler, station, plan, task, attempt, pause, path, fields)
+
+    @staticmethod
+    def _device_job(scheduler, task, attempt):
+        if task.operation not in STAGES or task.job_id is None:
+            raise TaskBlocked("unsupported device task")
+        return scheduler.store.device_job(attempt.run_id, task.job_id)
+
+    def _run_device(self, scheduler, station, plan, task, attempt, pause, path, fields, *, guard=None):
+        job = self._device_job(scheduler, task, attempt)
+        device = next(device for device in plan.devices if device.device_id == job.device_id)
+        channels = _resources(station.endpoints[device.role])
+        journal = _DeviceJournal(scheduler, attempt, job, channels, guard=guard)
+        try:
+            journal.check_lease()
+            with station.session(device.role) as client:
+                client.pause_requested = pause
+                client.on_event = journal.progress
+                observed = self.observe(client, station.endpoints[device.role])
+                preflight(observed, fields, path.stat().st_size)
+                strategy = observed["capabilities"]["strategy"]
+                if (fields["manifest_digest"] != job.manifest_digest
+                        or self._device_ref(station, device.role, observed) != device):
+                    raise TaskBlocked("artifact or device identity changed")
+                if guard is not None and (strategy == "DIRECT"
+                                          or not observed["capabilities"]["preserves_active_during_download"]):
+                    raise TaskBlocked("device cannot safely prepare a Protected Fleet release")
+                if strategy == "DIRECT" and DIRECT not in plan.permissions:
+                    raise TaskBlocked("Direct strategy lacks maintenance approval")
+                if pause():
+                    raise TaskPaused()
+                live = observed["status"]
+                journal.observe(task.operation, live)
+                if task.operation == "admit":
+                    return self._admit(journal, live, fields)
+                return DeviceTransactionEngine.advance(task.operation, client, journal, job, path, fields, live)
+        except TransferPaused as exc:
+            raise TaskPaused() from exc
+        except (ConnectionError, TimeoutError, EOFError):
+            return RetryLater(1)
+        except Rejected as exc:
+            if str(exc) == "BUSY":
+                return RetryLater(1)
+            raise TaskBlocked(str(exc)) from exc
+
+    @staticmethod
+    def _admit(journal, live, fields):
+        if journal.job.transaction is None:
+            number, before = DeviceTransactionEngine.admit(live, fields["manifest_digest"])
+        else:
+            number, before = journal.job.transaction, json.loads(journal.job.before)
+            DeviceTransactionEngine.require_original(live, number, fields["manifest_digest"], before)
+        journal.bind(number, before)
+        return TaskResult()
+
+
+
+class NativeDeviceExecutor(DeviceExecutor):
+    """File-backed device provider compatible with previously approved plans."""
 
     def _station(self):
         station = Station(self.station_path, self.native)
@@ -78,174 +214,47 @@ class NativeDeviceExecutor:
         })
         return station, config, topology
 
-    def plan(self, images, *, direct=False):
-        """Read live identities and compile an independent multi-target Native plan."""
-        station, config, topology = self._station()
-        devices, jobs, resources, tasks = [], [], [], []
-        for target, artifact in sorted(images.items()):
-            endpoint = station.endpoints[target]
-            channels = _resources(endpoint)
-            claims = tuple(ResourceClaim(resource.id, resource.mode) for resource in channels)
-            with self.workspace.snapshot(artifact) as path, station.session(target) as client:
-                fields = authorize_image(path, station.policy, target)
-                observed = query(client)
-                preflight(observed, fields, path.stat().st_size)
-            strategy = observed["capabilities"]["strategy"]
-            if strategy == "DIRECT" and not direct:
-                raise TaskBlocked("Direct strategy requires explicit maintenance approval")
-            devices.append(self._device_ref(station, target, observed))
-            jobs.append(JobSpec(target, target, artifact, fields["manifest_digest"]))
-            resources.extend(channels)
-            prior = None
-            for stage in STAGES:
-                task_id = f"{target}/{stage}"
-                deps = (TaskDependency(prior, Evidence.READY if stage == "activate" else Evidence.SUCCESS),) if prior else ()
-                tasks.append(Task(task_id, stage, target, deps, claims))
-                prior = task_id
-        return DeploymentPlan(
-            self.project_id, station.instance, self.revision, config, topology, "native-stages-1",
-            "independent", tuple(devices), tuple(resources), tuple(jobs), tuple(tasks),
-            permissions=(DIRECT,) if direct else (),
-        )
+class SerialDeviceExecutor(DeviceExecutor):
+    """Experimental single-device serial path restricted to local software PTYs."""
+
+    planner_version = "serial-pty-1"
+
+    def _station(self):
+        import re
+        import stat
+        station = Station(self.station_path)
+        if not station.endpoints:
+            raise TaskBlocked("empty serial station")
+        for ep in station.endpoints.values():
+            if ep.kind != "serial" or ep.options.get("qualification") != "pty":
+                raise TaskBlocked("serial station requires a qualified provider")
+            path = Path(ep.address).resolve(strict=True)
+            if not re.fullmatch(r"/dev/(pts/[0-9]+|ttys[0-9]+)", str(path)) or not stat.S_ISCHR(path.stat().st_mode):
+                raise TaskBlocked("physical serial station requires H1 qualification")
+            if not re.fullmatch(r"(?:[0-9a-f]{2}){1,32}", str(ep.options.get("expected_uid", ""))):
+                raise TaskBlocked("serial station requires an expected device UID")
+        policy = Deployment.load(station.policy)
+        keys = {target: {kid: sha256(policy.key(info["keys"], int(kid))).hexdigest()
+                         for kid, key in info["keys"].items() if not key["revoked"]}
+                for target, info in policy.targets.items()}
+        config = _digest({"station": _file_digest(self.station_path), "policy": _file_digest(station.policy),
+                          "keys": keys})
+        topology = _digest({name: ep.options["expected_uid"] for name, ep in station.endpoints.items()})
+        return station, config, topology
+
+    def observe(self, client, endpoint):
+        observed = query(client)
+        uid = client.device_uid()
+        if uid is None or uid != endpoint.options["expected_uid"]:
+            raise TaskBlocked("serial device UID missing or changed")
+        observed["identity"]["uid"] = uid
+        return observed
 
     @staticmethod
     def _device_ref(station, target, snapshot):
-        identity = snapshot["identity"]
-        strategy = snapshot["capabilities"]["strategy"]
-        return DeviceRef(station.instance, "native", target, target, identity["hardware_revision"],
-                         _digest({"device": identity, "strategy": strategy}))
-
-    @contextmanager
-    def _write_scope(self, station_id):
-        station, _, _ = self._station()
-        if station.instance != station_id:
-            raise TaskBlocked("Native station does not match the coordinator domain")
-        with station.write_scope():
-            yield
-
-    def scheduler(self, store, **options):
-        """Construct a coordinator out of the legacy write scope and staged workers."""
-        scheduler = Scheduler(store, lambda task, attempt, pause: self._execute(
-            scheduler, task, attempt, pause),
-            write_scope=lambda: self._write_scope(store.station_id), **options)
-        return scheduler
-
-    def _execute(self, scheduler, task, attempt, pause):
-        plan = scheduler.store.plan(attempt.run_id)
-        station, config, topology = self._station()
-        if (plan.project_id, plan.station_id, plan.station_revision, plan.configuration_digest,
-            plan.topology_digest, plan.planner_version, plan.policy, plan.release_digest) != (
-                self.project_id, station.instance, self.revision, config, topology,
-                "native-stages-1", "independent", None):
-            raise TaskBlocked("staged deployment binding changed")
-        job = self._device_job(scheduler, task, attempt)
-        device = next(device for device in plan.devices if device.device_id == job.device_id)
-        with self.workspace.snapshot(job.artifact_digest) as path:
-            fields = authorize_image(path, station.policy, device.role)
-            return self._run_device(scheduler, station, plan, task, attempt, pause, path, fields)
-
-    @staticmethod
-    def _device_job(scheduler, task, attempt):
-        if task.operation not in STAGES or task.job_id is None:
-            raise TaskBlocked("unsupported device task")
-        return scheduler.store.device_job(attempt.run_id, task.job_id)
-
-    def _run_device(self, scheduler, station, plan, task, attempt, pause, path, fields, *, guard=None):
-        job = self._device_job(scheduler, task, attempt)
-        device = next(device for device in plan.devices if device.device_id == job.device_id)
-        channels = _resources(station.endpoints[device.role])
-        journal = _DeviceJournal(scheduler, attempt, job, channels, guard=guard)
-        try:
-            journal.check_lease()
-            with station.session(device.role) as client:
-                client.pause_requested = pause
-                client.on_event = journal.progress
-                observed = query(client)
-                preflight(observed, fields, path.stat().st_size)
-                strategy = observed["capabilities"]["strategy"]
-                if (fields["manifest_digest"] != job.manifest_digest
-                        or _digest({"device": observed["identity"], "strategy": strategy}) != device.identity_digest):
-                    raise TaskBlocked("artifact or device identity changed")
-                if guard is not None and (strategy == "DIRECT"
-                                          or not observed["capabilities"]["preserves_active_during_download"]):
-                    raise TaskBlocked("device cannot safely prepare a Protected Fleet release")
-                if strategy == "DIRECT" and DIRECT not in plan.permissions:
-                    raise TaskBlocked("Direct strategy lacks maintenance approval")
-                if pause():
-                    raise TaskPaused()
-                live = observed["status"]
-                journal.observe(task.operation, live)
-                if task.operation == "admit":
-                    return self._admit(journal, live, fields)
-                return self._stage(task.operation, client, journal, job, path, fields, live)
-        except TransferPaused as exc:
-            raise TaskPaused() from exc
-        except (ConnectionError, TimeoutError, EOFError):
-            return RetryLater(1)
-        except Rejected as exc:
-            if str(exc) == "BUSY":
-                return RetryLater(1)
-            raise TaskBlocked(str(exc)) from exc
-
-    @staticmethod
-    def _admit(journal, live, fields):
-        if journal.job.transaction is None:
-            number, before = DeviceTransactionEngine.admit(live, fields["manifest_digest"])
-        else:
-            number, before = journal.job.transaction, json.loads(journal.job.before)
-            DeviceTransactionEngine.require_original(live, number, fields["manifest_digest"], before)
-        journal.bind(number, before)
-        return TaskResult()
-
-    @staticmethod
-    def _stage(operation, client, journal, job, path, fields, live):
-        if job.transaction is None:
-            raise TaskBlocked("no durable device intent")
-        before = json.loads(job.before)
-        reset = ResetObservation.UNKNOWN if journal.has("reset_intent") else ResetObservation.NONE
-        decision = reconcile(live, transaction=job.transaction, before=before,
-                             manifest_digest=job.manifest_digest, size=path.stat().st_size, reset=reset)
-        if decision.action in {RecoveryAction.BLOCK, RecoveryAction.FAILED}:
-            raise TaskBlocked(decision.reason)
-        if operation == "prepare":
-            if decision.action in {RecoveryAction.BEGIN, RecoveryAction.CONTINUE_TRANSFER}:
-                journal.intent("prepare")
-                live = client.prepare(path, job.transaction)
-                journal.observe("prepared", live)
-                if live["phase"] != "READY":
-                    raise TaskBlocked("device did not reach READY")
-            elif decision.action not in {RecoveryAction.PREPARED, RecoveryAction.READBACK}:
-                raise TaskBlocked("unexpected state before prepare")
-            return TaskResult((Evidence.READY,))
-        if operation == "activate":
-            if decision.action == RecoveryAction.PREPARED:
-                journal.intent("activate")
-                client.activate(job.transaction)
-                observed = require_transaction(client.status(), job.transaction, job.manifest_digest)
-                journal.observe("activated", observed)
-                if observed["phase"] not in {"INSTALLING", "TRIAL", "CONFIRMING", "IDLE"}:
-                    raise TaskBlocked("device did not acknowledge activation in its state")
-            elif decision.action not in {RecoveryAction.FIRST_RESET, RecoveryAction.WAIT_DEVICE,
-                                        RecoveryAction.READBACK}:
-                raise TaskBlocked("candidate is not ready for activation")
-            return TaskResult()
-        if operation == "reset":
-            if decision.action == RecoveryAction.FIRST_RESET:
-                journal.intent("reset", once=True)
-                client.reboot(job.transaction)
-                observed = require_transaction(client.status(), job.transaction, job.manifest_digest)
-                journal.observe("reset_acknowledged", observed)
-            elif decision.action not in {RecoveryAction.WAIT_DEVICE, RecoveryAction.READBACK}:
-                raise TaskBlocked("candidate is not ready for first reset")
-            return TaskResult()
-        if decision.action == RecoveryAction.READBACK:
-            if check_result(client, job.transaction, fields) != "success":
-                return RetryLater(1)
-            journal.verified(fields)
-            return TaskResult((Evidence.CONFIRMED,))
-        if decision.action == RecoveryAction.WAIT_DEVICE:
-            return RetryLater(1)
-        raise TaskBlocked("APP confirmation or reset requires reconciliation")
+        ref = DeviceExecutor._device_ref(station, target, snapshot)
+        return DeviceRef(station.instance, "serial-pty", "uid/" + snapshot["identity"]["uid"],
+                         target, ref.hardware_revision, ref.identity_digest)
 
 
 class _DeviceJournal:

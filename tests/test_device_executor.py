@@ -106,6 +106,88 @@ class StagedExecutorTests(unittest.TestCase):
                     self.assertEqual(client.last_result(), {"transaction": 1, "result": "CONFIRMED"})
                     self.assertEqual(client.query_image()["version"], "2.3.4")
 
+    def test_api_rejects_other_project_and_idempotently_attaches(self):
+        from uff_host.deployment.service import DeploymentAPI
+        executor, images = self.fixture()
+        api = DeploymentAPI("project", self.store, lambda policy: executor)
+        plan = api.create_plan("independent", images)
+        approval = Approval(plan.digest, 1, "operator", (), 1000)
+        with api.coordinator(plan) as commands:
+            run = commands.submit(approval, "same")
+            self.assertEqual(commands.submit(approval, "same"), run)
+            commands.attach(run)
+        other = DeploymentAPI("other", self.store, lambda policy: executor)
+        with self.assertRaises(Rejected):
+            other.inspect_run(run)
+
+    def test_pending_legacy_intent_blocks_managed_takeover(self):
+        from uff_host.jobs import DeploymentService
+        executor, images = self.fixture()
+        service = DeploymentService(self.workspace, Station(self.config, NATIVE))
+        original = service.run("board1", images["board1"], binding=True, pause=lambda: True)
+        self.assertEqual(original["state"], "paused")
+        with self.assertRaisesRegex(TaskBlocked, "legacy job"):
+            with executor.scheduler(self.store).open():
+                self.fail("managed takeover lost a legacy transaction")
+        resumed = service.run("board1", images["board1"], binding=True, resume=original["id"])
+        self.assertEqual(resumed["id"], original["id"])
+        self.assertEqual(resumed["state"], "success")
+
+    def test_managed_independent_fences_other_db_and_legacy_writer(self):
+        executor, images = self.fixture()
+        with executor.scheduler(self.store).open():
+            pass
+        with self.assertRaisesRegex(TaskBlocked, "another or missing"):
+            with executor.scheduler(StationStore(self.path / "other.db", self.store.station_id)).open():
+                self.fail("a second database claimed the station")
+        with self.assertRaisesRegex(Rejected, "FLEET_MANAGED"):
+            with Station(self.config, NATIVE).write_session("board1"):
+                self.fail("legacy writer entered a managed station")
+
+    def test_managed_serial_pty_rechecks_uid_before_each_stage(self):
+        import tty
+        from uff_host.deployment.executor import SerialDeviceExecutor
+        self.fixture()
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        tty.setraw(slave)
+        config = json.loads(self.config.read_text())
+        uid = b"fixture-A"
+        endpoint = dict(kind="serial", address=os.ttyname(slave),
+                        options=dict(expected_uid=uid.hex(), qualification="pty"))
+        config["endpoints"]["board1"] = endpoint
+        self.config.write_text(json.dumps(config))
+        def peer(value):
+            return subprocess.Popen([NATIVE, "--flash", str(self.path / "serial.nor"),
+                                     "--public-key", str(self.pub), "--maintenance", "--self-test",
+                                     "pass", "--fixture-uid", value], stdin=master, stdout=master)
+        process = peer(uid.decode())
+        try:
+            executor = SerialDeviceExecutor("project", self.workspace, self.config, revision=1)
+            digest = self.workspace.artifacts()[0]["digest"]
+            plan = executor.plan({"board1": digest})
+            self.assertEqual(plan.jobs[0].device_id, "uid/" + uid.hex())
+            process.terminate()
+            process.wait(3)
+            process = peer("fixture-B")
+            with executor.scheduler(self.store).open() as scheduler:
+                run = self.submit(scheduler, plan)
+                self.settled(scheduler, run)
+                self.assertEqual(self.store.run(run).state, RunState.BLOCKED)
+                self.assertIsNone(self.store.device_job(run, "board1").transaction)
+            process.terminate()
+            process.wait(3)
+            process = peer(uid.decode())
+            with executor.scheduler(self.store).open() as scheduler:
+                run = self.submit(scheduler, plan, key="verified")
+                self.settled(scheduler, run)
+                self.assertEqual(self.store.run(run).state, RunState.COMPLETED)
+                self.assertEqual(self.store.device_job(run, "board1").transaction, 1)
+        finally:
+            process.terminate()
+            process.wait(3)
+
     @contextmanager
     def persistent_peer(self):
         """Keep the C device alive while successive Host sessions reconnect."""
