@@ -36,6 +36,13 @@ class Endpoint:
             return f"tcp/{self.address.lower()}:{int(self.options['port'])}"
         return f"{self.kind}/{self.address.casefold()}"
 
+    def read_uid(self, client):
+        """Check an explicitly bound UID using the same open protocol session."""
+        uid = client.device_uid()
+        if "expected_uid" in self.options and (not uid or uid != self.options["expected_uid"]):
+            raise Rejected("BINDING")
+        return uid
+
     def connect(self, native=None):
         opt = self.options
         if self.kind == "serial":
@@ -126,9 +133,18 @@ class Station:
                 raise Rejected("FLEET_HELD")
             yield
 
+    def require_legacy_authority(self):
+        managed = {"qualification", "power_domain", "power_effect", "safety_domain"}
+        if any(ep.kind != "native" and not managed.isdisjoint(ep.options) for ep in self.endpoints.values()):
+            raise Rejected("STATION_PROVIDER_REQUIRED")
+
     @contextmanager
     def write_session(self, target):
+        self.require_legacy_authority()
         with self.write_scope(), self.session(target) as client:
+            endpoint = self.endpoints[target]
+            if "expected_uid" in endpoint.options:
+                endpoint.read_uid(client)
             yield client
 
     @contextmanager
@@ -195,6 +211,7 @@ def fleet_pass(station, release, on_checkpoint=None):
 
     from .deployment.legacy_owner import has_pending
 
+    station.require_legacy_authority()
     bundle = verify(Path(release), Deployment.load(station.policy))
     argv = station.interlock
     if (
@@ -224,8 +241,13 @@ def fleet_pass(station, release, on_checkpoint=None):
         for resource in sorted({station.endpoints[n].resource() for n in bundle.order}):
             stack.enter_context(resource_lock(resource))
 
+        @contextmanager
         def open_device(name):
-            return station.endpoints[name].connect(station.native)
+            endpoint = station.endpoints[name]
+            with endpoint.connect(station.native) as client:
+                if "expected_uid" in endpoint.options:
+                    endpoint.read_uid(client)
+                yield client
 
         journal = load_state(station.journal)
         if journal and journal.get("phase") == "COMPLETE" and journal.get("digest") == bundle.digest:

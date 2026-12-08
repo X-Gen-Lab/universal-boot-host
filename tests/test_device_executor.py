@@ -164,6 +164,35 @@ class StagedExecutorTests(unittest.TestCase):
             with Station(self.config, NATIVE).write_session("board1"):
                 self.fail("legacy writer entered a managed station")
 
+    def test_legacy_uid_and_site_policy_are_enforced_before_intent(self):
+        from uff_host.api import fleet_pass
+        from uff_host.jobs import DeploymentService
+        _, images = self.fixture()
+        station = Station(self.config, NATIVE)
+        service = DeploymentService(self.workspace, station)
+        saved = station.endpoints["board1"]
+        station.endpoints["board1"] = Endpoint("serial", "fixture", {"expected_uid": "aa"})
+        with saved.connect(NATIVE) as active, patch.object(Endpoint, "connect", lambda *a: nullcontext(
+                Client(active.transport))), patch.object(Client, "device_uid", return_value="bb"):
+            with self.assertRaisesRegex(Rejected, "BINDING"):
+                with station.write_session("board1"):
+                    self.fail("wrong UID passed the station write boundary")
+            with self.assertRaisesRegex(Rejected, "BINDING"):
+                service.preview("board1", images["board1"])
+            with self.assertRaisesRegex(Rejected, "BINDING"):
+                service.run("board1", images["board1"], binding=True)
+            self.assertFalse(self.workspace.jobs())
+            self.assertEqual(active.status()["transaction"], 0)
+        for key in ("qualification", "power_domain", "power_effect", "safety_domain"):
+            with self.subTest(key=key):
+                station.endpoints["board1"] = Endpoint("serial", "fixture", {key: "site"})
+                with self.assertRaisesRegex(Rejected, "STATION_PROVIDER_REQUIRED"):
+                    with station.write_session("board1"):
+                        self.fail("legacy write admission ignored a managed site configuration")
+                with self.assertRaisesRegex(Rejected, "STATION_PROVIDER_REQUIRED"):
+                    fleet_pass(station, self.config)
+        self.assertFalse(self.workspace.jobs())
+
     def test_legacy_physical_resume_requires_original_observed_uid(self):
         from uff_host.jobs import DeploymentService
         _, images = self.fixture()

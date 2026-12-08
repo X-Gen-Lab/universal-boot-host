@@ -20,3 +20,7 @@ Host tests exercise a pair of C Native peers through pySerial PTYs, separate UID
 
 
 Legacy physical jobs record an optional UID read on the original session. Resuming or aborting requires the original UID on the current connection. Historical jobs without that observation remain inspectable and block automatic cutover. Inventory every project that used a pre-upgrade station before commissioning its station database.
+
+RC9 also enforces an explicitly configured expected UID on legacy preflight, single-device writes and fleet sessions. A physical station declaring qualification, power effects, power domains or safety domains requires the managed provider for writes. Legacy observation and history remain available.
+
+The admission boundary covers station-aware applications and `Station.write_session`. Low-level protocol clients with direct OS port access operate outside the station coordinator. On a commissioned station restrict raw transport and interlock permissions to the designated station authority.
