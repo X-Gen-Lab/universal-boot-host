@@ -175,6 +175,9 @@ class StagedExecutorTests(unittest.TestCase):
         with saved.connect(NATIVE) as active, patch.object(Endpoint, "connect", lambda *a: nullcontext(
                 Client(active.transport))), patch.object(Client, "device_uid", return_value="bb"):
             with self.assertRaisesRegex(Rejected, "BINDING"):
+                with station.write_session("board1"):
+                    self.fail("wrong UID passed the station write boundary")
+            with self.assertRaisesRegex(Rejected, "BINDING"):
                 service.preview("board1", images["board1"])
             with self.assertRaisesRegex(Rejected, "BINDING"):
                 service.run("board1", images["board1"], binding=True)

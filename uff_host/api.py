@@ -142,6 +142,9 @@ class Station:
     def write_session(self, target):
         self.require_legacy_authority()
         with self.write_scope(), self.session(target) as client:
+            endpoint = self.endpoints[target]
+            if "expected_uid" in endpoint.options:
+                endpoint.read_uid(client)
             yield client
 
     @contextmanager
